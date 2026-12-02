@@ -116,3 +116,5 @@ export {
   SalesforceValidationError,
   isNotFound,
 } from "./errors.js";
+export { DataSeed, type DataSeedInput } from "./DataSeed.js";
+export { seedRef, type SeedRecipe, type SeedGroup, type SeedRef, type SeedContext } from "./seedRecipe.js";
