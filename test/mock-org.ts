@@ -171,6 +171,14 @@ export interface MockOrg {
       }
     | undefined;
   setRotateConsumerKeyOnDeploy(rotate: boolean): void;
+  /** Organization row used by the scratch-org guard. Defaults to a non-scratch org. */
+  setOrganization(fields: { readonly isSandbox: boolean; readonly trialExpirationDate: string | null }): void;
+  /** Organization SOQL fails, as if the object is not readable. */
+  setOrganizationQueryFailure(failQuery: boolean): void;
+  /** Every data API call answers 404, as if the scratch org was deleted. */
+  setOrgGone(gone: boolean): void;
+  dataRecords(sobject: string): ReadonlyArray<Record<string, unknown>>;
+  clearDataRecords(): void;
 }
 
 export interface MockOrgOptions {
@@ -277,7 +285,8 @@ const unescapeSoql = (value: string): string =>
 
 interface Condition {
   readonly field: string;
-  readonly value: string | boolean | null;
+  readonly op: "eq" | "in";
+  readonly value: string | boolean | null | ReadonlyArray<string>;
 }
 
 const parseWhere = (soql: string): Condition[] => {
@@ -291,6 +300,16 @@ const parseWhere = (soql: string): Condition[] => {
     .map((part) => part.trim())
     .filter((part) => part.length > 0)
     .map((part) => {
+      const inList = part.match(/^([\w.]+)\s+IN\s*\((.*)\)$/i);
+      if (inList !== null && inList[1] !== undefined && inList[2] !== undefined) {
+        const values: string[] = [];
+        for (const match of inList[2].matchAll(/'((?:\\'|[^'])*)'/g)) {
+          if (match[1] !== undefined) {
+            values.push(unescapeSoql(match[1]));
+          }
+        }
+        return { field: inList[1], op: "in" as const, value: values };
+      }
       const match = part.match(/^([\w.]+)\s*=\s*(null|true|false|'(?:\\'|[^'])*')$/i);
       if (match === null || match[1] === undefined || match[2] === undefined) {
         throw new Error(`Mock SOQL could not parse condition: ${part}`);
@@ -306,7 +325,7 @@ const parseWhere = (soql: string): Condition[] => {
       } else {
         value = unescapeSoql(raw.slice(1, -1));
       }
-      return { field: match[1], value };
+      return { field: match[1], op: "eq" as const, value };
     });
 };
 
@@ -343,8 +362,16 @@ export const startMockOrg = async (options: MockOrgOptions = {}): Promise<MockOr
   const activeScratchOrgs = new Map<string, StoredActiveScratchOrg>();
   const requests: RecordedRequest[] = [];
   const pages = new Map<string, ReadonlyArray<Record<string, unknown>>>();
+  const dataRecords = new Map<string, Map<string, Record<string, unknown>>>();
   let pageSize = 200;
   let sequence = 0;
+  let organizationError = false;
+  let orgGone = false;
+  let organization: { Id: string; IsSandbox: boolean; TrialExpirationDate: string | null } = {
+    Id: orgId,
+    IsSandbox: false,
+    TrialExpirationDate: null,
+  };
 
   const nextId = (prefix: string): string => {
     sequence += 1;
@@ -371,7 +398,11 @@ export const startMockOrg = async (options: MockOrgOptions = {}): Promise<MockOr
     rotateConsumerKeyOnDeploy = false;
     requests.length = 0;
     pages.clear();
+    dataRecords.clear();
     pageSize = 200;
+    organizationError = false;
+    orgGone = false;
+    organization = { Id: orgId, IsSandbox: false, TrialExpirationDate: null };
     rejectRemoteDelete = false;
     echoCredentialFailure = false;
     rejectUnstoredCredentialPut = false;
@@ -421,7 +452,13 @@ export const startMockOrg = async (options: MockOrgOptions = {}): Promise<MockOr
   };
 
   const matches = (record: Record<string, unknown>, conditions: ReadonlyArray<Condition>): boolean =>
-    conditions.every((condition) => fieldOf(record, condition.field) === condition.value);
+    conditions.every((condition) => {
+      const actual = fieldOf(record, condition.field);
+      if (condition.op === "in" && Array.isArray(condition.value)) {
+        return typeof actual === "string" && condition.value.includes(actual);
+      }
+      return actual === condition.value;
+    });
 
   const queryRows = (soql: string): Record<string, unknown>[] => {
     const name = objectName(soql);
@@ -459,6 +496,13 @@ export const startMockOrg = async (options: MockOrgOptions = {}): Promise<MockOr
     }
     if (name === "Profile") {
       return [...profiles.values()].map((profile) => ({ ...profile })).filter((record) => matches(record, conditions));
+    }
+    if (name === "Organization") {
+      return [{ ...organization }];
+    }
+    const seeded = dataRecords.get(name);
+    if (seeded !== undefined) {
+      return [...seeded.values()].filter((record) => matches(record, conditions));
     }
     if (name === "ExternalClientApplication") {
       return [...clientApps.values()]
@@ -646,6 +690,221 @@ export const startMockOrg = async (options: MockOrgOptions = {}): Promise<MockOr
     return components;
   };
 
+  const idPrefix = (sobject: string): string => {
+    const known: Record<string, string> = {
+      Account: "001",
+      Contact: "003",
+      Opportunity: "006",
+      Lead: "00Q",
+      Case: "500",
+    };
+    return known[sobject] ?? "a01";
+  };
+
+  const referenceValue = (value: unknown, ids: ReadonlyMap<string, string>): unknown => {
+    if (typeof value !== "string") {
+      return value;
+    }
+    const match = /^@\{([A-Za-z][A-Za-z0-9_]*)\.id\}$/.exec(value);
+    if (match === null || match[1] === undefined) {
+      return value;
+    }
+    const id = ids.get(match[1]);
+    if (id === undefined) {
+      throw new Error(`Unknown reference ${match[1]}`);
+    }
+    return id;
+  };
+
+  const insertDataRecord = (sobject: string, fields: Record<string, unknown>): string => {
+    const id = nextId(idPrefix(sobject));
+    const row: Record<string, unknown> = { Id: id, attributes: { type: sobject } };
+    for (const [key, value] of Object.entries(fields)) {
+      if (key !== "attributes") {
+        row[key] = value;
+      }
+    }
+    let table = dataRecords.get(sobject);
+    if (table === undefined) {
+      table = new Map();
+      dataRecords.set(sobject, table);
+    }
+    table.set(id, row);
+    return id;
+  };
+
+  const referencedByOther = (id: string): boolean => {
+    for (const table of dataRecords.values()) {
+      for (const row of table.values()) {
+        if (row.Id === id) {
+          continue;
+        }
+        for (const value of Object.values(row)) {
+          if (value === id) {
+            return true;
+          }
+        }
+      }
+    }
+    return false;
+  };
+
+  const deleteDataRecord = (id: string): boolean => {
+    for (const table of dataRecords.values()) {
+      if (table.delete(id)) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  const handleCompositeGraph = (response: ServerResponse, body: unknown): void => {
+    const root = body !== null && typeof body === "object" && !Array.isArray(body) ? (body as Record<string, unknown>) : undefined;
+    const graphs = root === undefined ? undefined : root.graphs;
+    if (!Array.isArray(graphs)) {
+      fail(response, 400, "graphs are required", "INVALID_INPUT");
+      return;
+    }
+    const results: Array<Record<string, unknown>> = [];
+    for (const graph of graphs) {
+      const record = graph !== null && typeof graph === "object" ? (graph as Record<string, unknown>) : undefined;
+      const graphId = typeof record?.graphId === "string" ? record.graphId : "graph";
+      const subrequests = Array.isArray(record?.compositeRequest) ? record.compositeRequest : undefined;
+      if (subrequests === undefined) {
+        fail(response, 400, "compositeRequest is required", "INVALID_INPUT");
+        return;
+      }
+      const ids = new Map<string, string>();
+      const created: string[] = [];
+      const compositeResponse: Array<Record<string, unknown>> = [];
+      let failed = false;
+      for (const subrequest of subrequests) {
+        const part = subrequest !== null && typeof subrequest === "object" ? (subrequest as Record<string, unknown>) : undefined;
+        const referenceId = typeof part?.referenceId === "string" ? part.referenceId : "";
+        const url = typeof part?.url === "string" ? part.url : "";
+        const sobject = url.match(/\/sobjects\/([A-Za-z][A-Za-z0-9_]*)/)?.[1];
+        const fields = part?.body !== null && typeof part?.body === "object" && !Array.isArray(part?.body)
+          ? (part.body as Record<string, unknown>)
+          : undefined;
+        if (sobject === undefined || fields === undefined || referenceId.length === 0) {
+          failed = true;
+          compositeResponse.push({
+            body: [{ message: "subrequest is missing a url, referenceId, or body", errorCode: "INVALID_INPUT" }],
+            httpHeaders: {},
+            httpStatusCode: 400,
+            referenceId,
+          });
+          break;
+        }
+        try {
+          const resolved: Record<string, unknown> = {};
+          for (const [key, value] of Object.entries(fields)) {
+            resolved[key] = referenceValue(value, ids);
+          }
+          const id = insertDataRecord(sobject, resolved);
+          ids.set(referenceId, id);
+          created.push(id);
+          compositeResponse.push({
+            body: { id, success: true, errors: [] },
+            httpHeaders: {},
+            httpStatusCode: 201,
+            referenceId,
+          });
+        } catch (cause) {
+          failed = true;
+          compositeResponse.push({
+            body: [{ message: cause instanceof Error ? cause.message : "reference failed", errorCode: "PROCESSING_HALTED" }],
+            httpHeaders: {},
+            httpStatusCode: 400,
+            referenceId,
+          });
+          break;
+        }
+      }
+      if (failed) {
+        for (const id of created) {
+          deleteDataRecord(id);
+        }
+      }
+      results.push({
+        graphId,
+        isSuccessful: !failed,
+        graphResponse: { compositeResponse },
+      });
+    }
+    send(response, 200, { graphs: results });
+  };
+
+  const handleCompositeCreate = (response: ServerResponse, body: unknown): void => {
+    const root = body !== null && typeof body === "object" && !Array.isArray(body) ? (body as Record<string, unknown>) : undefined;
+    const records = root === undefined ? undefined : root.records;
+    if (!Array.isArray(records)) {
+      fail(response, 400, "records are required", "INVALID_INPUT");
+      return;
+    }
+    const created: string[] = [];
+    const results: Array<Record<string, unknown>> = [];
+    for (const record of records) {
+      const row = record !== null && typeof record === "object" ? (record as Record<string, unknown>) : undefined;
+      const attributes = row === undefined ? undefined : row.attributes;
+      const type =
+        attributes !== null && typeof attributes === "object" && !Array.isArray(attributes)
+          ? (attributes as Record<string, unknown>).type
+          : undefined;
+      if (row === undefined || typeof type !== "string") {
+        for (const id of created) {
+          deleteDataRecord(id);
+        }
+        fail(response, 400, "each record needs attributes.type", "INVALID_INPUT");
+        return;
+      }
+      const fields: Record<string, unknown> = {};
+      for (const [key, value] of Object.entries(row)) {
+        if (key === "attributes") {
+          continue;
+        }
+        if (typeof value === "string" && value.includes("@{")) {
+          for (const id of created) {
+            deleteDataRecord(id);
+          }
+          fail(response, 400, "sObject Collections cannot resolve references", "INVALID_FIELD");
+          return;
+        }
+        fields[key] = value;
+      }
+      const id = insertDataRecord(type, fields);
+      created.push(id);
+      results.push({ id, success: true, errors: [] });
+    }
+    send(response, 201, results);
+  };
+
+  const handleCompositeDelete = (response: ServerResponse, url: URL): void => {
+    const ids = (url.searchParams.get("ids") ?? "").split(",").filter((id) => id.length > 0);
+    if (ids.length > 200) {
+      fail(response, 400, "too many ids", "LIMIT_EXCEEDED");
+      return;
+    }
+    const results = ids.map((id) => {
+      if (!referencedByOther(id) && deleteDataRecord(id)) {
+        return { id, success: true, errors: [] };
+      }
+      if (referencedByOther(id)) {
+        return {
+          id,
+          success: false,
+          errors: [{ statusCode: "DELETE_FAILED", message: "record is associated with children", fields: [] }],
+        };
+      }
+      return {
+        id,
+        success: false,
+        errors: [{ statusCode: "ENTITY_IS_DELETED", message: "entity is deleted", fields: [] }],
+      };
+    });
+    send(response, 200, results);
+  };
+
   const server = createServer((request, response) => {
     void (async () => {
       try {
@@ -709,6 +968,10 @@ export const startMockOrg = async (options: MockOrgOptions = {}): Promise<MockOr
         }
         if (request.headers.authorization !== `Bearer ${token}`) {
           fail(response, 401, "Session expired or invalid", "INVALID_SESSION_ID");
+          return;
+        }
+        if (orgGone && url.pathname.startsWith("/services/data")) {
+          fail(response, 404, "The org has been deleted", "NOT_FOUND");
           return;
         }
         if (request.method === "GET" && url.pathname === "/services/oauth2/userinfo") {
@@ -831,6 +1094,10 @@ export const startMockOrg = async (options: MockOrgOptions = {}): Promise<MockOr
             return;
           }
           requests.push({ method: "GET", resource: "query", soql, path: `${url.pathname}${url.search}` });
+          if (organizationError && /\bFROM\s+Organization\b/i.test(soql)) {
+            fail(response, 400, "Organization is not queryable", "INVALID_TYPE");
+            return;
+          }
           writePage(response, queryRows(soql));
           return;
         }
@@ -1309,6 +1576,34 @@ export const startMockOrg = async (options: MockOrgOptions = {}): Promise<MockOr
           }
 
           fail(response, 404, `No route ${url.pathname}`, "NOT_FOUND");
+          return;
+        }
+
+        const composite = url.pathname.match(/^\/services\/data\/v[\d.]+\/composite\/(graph|sobjects)$/);
+        if (composite !== null && composite[1] !== undefined) {
+          const kind = composite[1];
+          const raw = await readBody(request);
+          const body = raw.length === 0 ? undefined : (JSON.parse(raw) as unknown);
+          const path = `${url.pathname}${url.search}`;
+          requests.push({
+            method: request.method ?? "GET",
+            resource: kind === "graph" ? "composite-graph" : "composite-sobjects",
+            path,
+            ...(body === undefined ? {} : { body }),
+          });
+          if (kind === "graph" && request.method === "POST") {
+            handleCompositeGraph(response, body);
+            return;
+          }
+          if (kind === "sobjects" && request.method === "POST") {
+            handleCompositeCreate(response, body);
+            return;
+          }
+          if (kind === "sobjects" && request.method === "DELETE") {
+            handleCompositeDelete(response, url);
+            return;
+          }
+          fail(response, 405, `Unsupported ${request.method} composite/${kind}`, "METHOD_NOT_ALLOWED");
           return;
         }
 
@@ -2007,6 +2302,24 @@ export const startMockOrg = async (options: MockOrgOptions = {}): Promise<MockOr
     },
     setRotateConsumerKeyOnDeploy: (rotate) => {
       rotateConsumerKeyOnDeploy = rotate;
+    },
+    setOrganization: (fields) => {
+      organization = {
+        Id: orgId,
+        IsSandbox: fields.isSandbox,
+        TrialExpirationDate: fields.trialExpirationDate,
+      };
+      organizationError = false;
+    },
+    setOrganizationQueryFailure: (failQuery) => {
+      organizationError = failQuery;
+    },
+    setOrgGone: (gone) => {
+      orgGone = gone;
+    },
+    dataRecords: (sobject) => [...(dataRecords.get(sobject)?.values() ?? [])],
+    clearDataRecords: () => {
+      dataRecords.clear();
     },
   };
 };

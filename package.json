@@ -1,7 +1,7 @@
 {
   "name": "alchemy-salesforce",
   "version": "0.1.1",
-  "description": "Alchemy provider for Salesforce org configuration: CSP trusted sites, remote sites, permission set assignments, external client apps, external credentials, named credentials, and principal access.",
+  "description": "Alchemy provider for Salesforce org configuration and scratch-org test data: scratch orgs, CSP trusted sites, remote sites, permission set assignments, external client apps, credentials, and DataSeed.",
   "type": "module",
   "license": "MIT",
   "repository": {
@@ -52,5 +52,8 @@
     "salesforce",
     "infrastructure-as-code",
     "effect"
-  ]
+  ],
+  "dependencies": {
+    "@faker-js/faker": "9.9.0"
+  }
 }

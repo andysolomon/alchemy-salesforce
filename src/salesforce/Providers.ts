@@ -1,5 +1,6 @@
 import * as Provider from "alchemy/Provider";
 import * as Layer from "effect/Layer";
+import { DataSeedResource, DataSeedProvider } from "./DataSeed.js";
 import { CspTrustedSite, CspTrustedSiteProvider } from "./CspTrustedSite.js";
 import { OrgDirectoryLive } from "./connection.js";
 import { CorsAllowedOrigin, CorsAllowedOriginProvider } from "./CorsAllowedOrigin.js";
@@ -36,6 +37,7 @@ export const providers = () =>
     Provider.collection([
       Org,
       ScratchOrg,
+      DataSeedResource,
       CspTrustedSite,
       CorsAllowedOrigin,
       PermissionSetAssignment,
@@ -52,6 +54,7 @@ export const providers = () =>
       Layer.mergeAll(
         OrgProvider,
         ScratchOrgProvider,
+        DataSeedProvider,
         CspTrustedSiteProvider,
         CorsAllowedOriginProvider,
         PermissionSetAssignmentProvider,

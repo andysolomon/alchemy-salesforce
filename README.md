@@ -1,6 +1,6 @@
 # alchemy-salesforce
 
-Alchemy provider for Salesforce org configuration. It manages scratch orgs, CSP trusted sites, CORS allowed origins, remote site settings, permission set and permission set group assignments, external client apps, external credentials, named credentials, credential secrets, and principal access.
+Alchemy provider for Salesforce org configuration. It manages scratch orgs, scratch-org test data, CSP trusted sites, CORS allowed origins, remote site settings, permission set and permission set group assignments, external client apps, external credentials, named credentials, credential secrets, and principal access.
 
 Because Alchemy reads the org back, the same stack also gives you `alchemy drift` for Salesforce: a nightly job can report a trusted site, CORS origin, or credential that someone changed by hand in Setup.
 
@@ -78,6 +78,7 @@ See `examples/single-org.ts` and `examples/multi-org.ts`.
 | [`examples/single-org.ts`](examples/single-org.ts) | One org per stage: trusted site, remote site, permission set assignment |
 | [`examples/multi-org.ts`](examples/multi-org.ts) | Two orgs wired together with OAuth client credentials, without hard-coded URLs |
 | [`examples/scratch-org.ts`](examples/scratch-org.ts) | A disposable scratch org per stage: create it, push source with `Command.Exec`, assign a permission set group, allow a local dev server through CORS |
+| [`examples/scratch-org-seed.ts`](examples/scratch-org-seed.ts) | That scratch org, plus Accounts, Contacts, and Opportunities from a typed recipe |
 | [`examples/salesforce-cloudflare/`](examples/salesforce-cloudflare) | A Cloudflare Worker and the Named Credential that calls it, in one stack. The Worker URL and shared secret never get copied by hand |
 | [`examples/github-actions/`](examples/github-actions) | Workflows: plan on pull requests, deploy uat then prod, nightly drift issues, a scratch org per pull request |
 
@@ -87,6 +88,7 @@ See `examples/single-org.ts` and `examples/multi-org.ts`.
 | --- | --- | --- | --- |
 | `Org` | No Salesforce write. Resolves an alias | No-op | The named alias. `list` is empty |
 | `ScratchOrg` | `sf org create scratch` from a Dev Hub. Adopts a live scratch org already under the alias | `sf org delete scratch`, or delete the Dev Hub's `ActiveScratchOrg` row when the alias is not authorized here | `sf org display`, then the Dev Hub. `list` is empty |
+| `DataSeed` | Composite Graph insert of a typed recipe. A changed recipe or seed deletes the tracked ids and inserts again | DELETE the tracked ids. An org that is already gone counts as deleted | SOQL `Id` only, to see whether the tracked rows are still there. `list` is empty |
 | `CspTrustedSite` | REST sObject `CspTrustedSite` | DELETE that row | SOQL / sObject retrieve |
 | `CorsAllowedOrigin` | REST sObject `CorsWhitelistEntry` | DELETE that row | SOQL / sObject retrieve |
 | `PermissionSetAssignment` | POST an assignment of an existing permission set to an existing user | DELETE that row (unassign) | SOQL. A new user or permission set is a replace |
@@ -130,6 +132,47 @@ const scratch = yield* Salesforce.ScratchOrg("Scratch", {
 **On CI runners.** A runner that did not create the org has no local login for the alias. Destroy then deletes the Dev Hub's `ActiveScratchOrg` row, which deletes the org, so closing a pull request cleans up even on a fresh runner. Redeploy checks the Dev Hub first and, if the org is still active, logs back in with `sf org login jwt` using `SF_JWT_CLIENT_ID` and `SF_JWT_KEY_FILE` (the Dev Hub connected app's consumer key and private key; `SF_JWT_INSTANCE_URL` defaults to `https://test.salesforce.com`). Without those it fails with instructions rather than creating a second org.
 
 Pushing source is not this provider's job. `examples/scratch-org.ts` runs `sf project deploy start` with Alchemy's `Command.Exec`, and feeds its output into later resources so they wait for the deploy.
+
+### `DataSeed`
+
+Seeds sObject rows into a **scratch org** from a TypeScript recipe. No Snowfakery, no Python, no CumulusCI. `examples/scratch-org-seed.ts` creates a scratch org and seeds Accounts, Contacts, and Opportunities.
+
+```ts
+const seeded = yield* Salesforce.DataSeed("Sample", {
+  targetOrg: scratch, // or scratch.alias, or omit for the default org
+  seed: 20261202,
+  recipe: {
+    Account: {
+      count: 5,
+      fields: {
+        Name: Salesforce.fake("company.name"),
+        BillingCity: Salesforce.fake("location.city"),
+      },
+    },
+    Contact: {
+      count: 5,
+      fields: {
+        LastName: Salesforce.fake("person.lastName"),
+        AccountId: Salesforce.ref("Account"),
+      },
+    },
+  },
+});
+```
+
+`ref("Account")` points each child at the parent with the same index (or `index % parentCount` when the counts differ). `ref("Account", 0)` pins an index. `ref("Account", "acme")` pins a record `name`. A field can be a literal, `fake("company.name")`, `fake("date.soon", { days: 30 })` (written as `YYYY-MM-DD`), or `(index, { faker }) => ...`.
+
+`fake()` runs on one `@faker-js/faker` instance. `seed` (default `0`) and a fixed reference date of 2020-01-01 UTC make the same recipe produce the same values. Fields are filled in field-name order, then record index, then sObject declaration order. A recipe can also be a function `(tools) => recipe`. Call faker inside that function only for values shared by every row; per-row values belong in `fake()` or a field function, because a recipe function runs once.
+
+Create inserts the rows. An unchanged recipe hash and seed is a no-op plan. Changing the recipe or the seed deletes the previously inserted ids, then inserts again. Destroy deletes those ids. A scratch org that is already gone counts as deleted. A reference cycle fails before any request.
+
+**Scratch org only.** Before any write, DataSeed reads `Organization`. `IsSandbox` must be true and `TrialExpirationDate` must be set. A sandbox (trial date null) and a production org are refused, and nothing is inserted. Passing the `ScratchOrg` resource is a marker (`expirationDate`) used only when that query errors. A successful Organization row that is not a scratch org wins over the marker. There is no opt-out.
+
+Inserts use the Composite Graph API: up to 500 nodes, depth 15, 15 sObject types, and 75 graphs in one payload. A connected set that exceeds those limits is inserted with sObject Collections (200 records per request), parents first, with references already resolved to ids.
+
+State stores the recipe SHA-256, the seed, the count per sObject, the inserted ids, the target alias, and, when you passed a ScratchOrg, its org id and expiration date. It does not store field values. Ids are kept so destroy and reseed can delete exactly these rows: a count cannot tell them from other records, and sObjects do not share a marker field. The hash covers the expanded values, so it is not the data, but it is still material. Do not publish state files. One recipe is limited to 10,000 records.
+
+`list` is empty and nuke is skipped. Tracked ids are the only ownership this resource has.
 
 ### `CspTrustedSite`
 
@@ -422,6 +465,7 @@ These showed up against live API 66 and 68 and are enforced in the provider:
 - **CORS object name.** Setup's "CORS Allowed Origins" is the `CorsWhitelistEntry` sObject (`UrlPattern`, `DeveloperName`, `MasterLabel`). The metadata type is `CorsWhitelistOrigin`.
 - **Permission set groups** are assigned with the same `PermissionSetAssignment` sObject, using `PermissionSetGroupId` instead of `PermissionSetId`.
 - **Scratch org cleanup.** Deleting the Dev Hub's `ActiveScratchOrg` row deletes the scratch org. Its `ScratchOrg` field is the 15-character org id.
+- **Data seed.** Composite Graph allows 500 nodes, depth 15, and 15 sObject types per payload. Larger or deeper recipes use sObject Collections, 200 records at a time, in dependency order. `DataSeed` will not write unless `Organization.IsSandbox` is true and `TrialExpirationDate` is set.
 - **Permission set definitions** are not created here. Tooling `PermissionSet` does not support create. Deploy the definition with `sf project deploy`, and use this provider to assign it.
 - **External Client Apps** are Metadata API only. Enable **Allow access to OAuth consumer secrets via Metadata API** or global OAuth settings cannot be read or deployed. `readMetadata` returns the consumer key in plaintext. Do not log that response. State stores the SHA-256 only. `consumerSecret` is never read or sent. Deploys copy `consumerKey`, `oauthLink`, and `orgScopedExternalApp` from the fresh read and force both rotate flags to false.
 
@@ -433,7 +477,7 @@ Use this provider when the same org configuration is applied to several orgs, ea
 
 ## State
 
-`localState()` writes one JSON file per resource under `.alchemy/state/<stack>/<stage>/`. Files hold the resource type, the props you passed, and the output attributes. They do not hold the access token. They do hold the credential digest described above. The directory is gitignored. Two stages never share a directory.
+`localState()` writes one JSON file per resource under `.alchemy/state/<stack>/<stage>/`. Files hold the resource type, the props you passed, and the output attributes. They do not hold the access token. They do hold the credential digest described above, and for `DataSeed` the recipe hash, seed, counts, and inserted record ids (not the field values). The directory is gitignored. Two stages never share a directory.
 
 When the alias and the stage name differ, set `SF_TARGET_ORG` and still pass a stable `--stage`.
 
@@ -445,6 +489,7 @@ When the alias and the stage name differ, set `SF_TARGET_ORG` and still pass a s
 - Credential values exist only in process memory for the apply. A crash before the write leaves Salesforce unchanged and leaves nothing secret on disk. A crash after the write still has only the digest in state.
 - This package does not deploy Apex, permission set definitions, or legacy named credentials.
 - `ScratchOrg` needs the `sf` CLI and an authorized Dev Hub, even when other resources use `SF_ORG_CREDENTIALS`. Scratch org limits are the Dev Hub's: a replacement deletes the old org before creating the new one.
+- `DataSeed` writes only to scratch orgs. It does not load production or sandbox data, and it does not run Snowfakery or Python. Replacing the scratch org (a new `orgId`) replaces the seed. A recipe is capped at 10,000 records.
 
 ## License
 

@@ -76,6 +76,24 @@ export {
   type RemoteSiteSettingProps,
 } from "./RemoteSiteSetting.js";
 export {
+  DataSeed,
+  type DataSeedAttributes,
+  type DataSeedInput,
+  type DataSeedProps,
+  type ScratchOrgTarget,
+} from "./DataSeed.js";
+export {
+  fake,
+  recipe,
+  ref,
+  type FakerField,
+  type FieldValue,
+  type Recipe,
+  type RecipeSource,
+  type RecordRecipe,
+  type SObjectRecipe,
+} from "./recipe.js";
+export {
   SCRATCH_EDITIONS,
   ScratchOrg,
   type ScratchEdition,
