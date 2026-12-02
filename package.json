@@ -1,10 +1,9 @@
 {
   "name": "alchemy-salesforce",
-  "version": "0.1.0",
-  "private": true,
-  "description": "Alchemy provider for Salesforce org configuration: CSP trusted sites, remote sites, permission set assignments, external credentials, named credentials, and principal access.",
+  "version": "0.1.1",
+  "description": "Alchemy provider for Salesforce org configuration: CSP trusted sites, remote sites, permission set assignments, external client apps, external credentials, named credentials, and principal access.",
   "type": "module",
-  "license": "UNLICENSED",
+  "license": "MIT",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/andysolomon/alchemy-salesforce.git"

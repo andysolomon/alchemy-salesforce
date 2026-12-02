@@ -3,6 +3,7 @@ import * as Layer from "effect/Layer";
 import { CspTrustedSite, CspTrustedSiteProvider } from "./CspTrustedSite.js";
 import { OrgDirectoryLive } from "./connection.js";
 import { CorsAllowedOrigin, CorsAllowedOriginProvider } from "./CorsAllowedOrigin.js";
+import { ExternalClientAppProvider, ExternalClientAppResource } from "./ExternalClientApp.js";
 import { ExternalCredential, ExternalCredentialProvider } from "./ExternalCredential.js";
 import {
   ExternalCredentialPrincipalAccess,
@@ -40,6 +41,7 @@ export const providers = () =>
       PermissionSetAssignment,
       PermissionSetGroupAssignment,
       RemoteSiteSetting,
+      ExternalClientAppResource,
       ExternalCredential,
       NamedCredential,
       ExternalCredentialSecretResource,
@@ -55,6 +57,7 @@ export const providers = () =>
         PermissionSetAssignmentProvider,
         PermissionSetGroupAssignmentProvider,
         RemoteSiteSettingProvider,
+        ExternalClientAppProvider,
         ExternalCredentialProvider,
         NamedCredentialProvider,
         ExternalCredentialSecretProvider,
