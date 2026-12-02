@@ -31,6 +31,12 @@ interface FakeState {
  * A stand-in `sf` binary. It answers `org display`, `org create scratch`,
  * `org delete scratch`, `org logout`, `org login jwt`, and `project deploy start` from a JSON
  * file, and records every call. Scratch orgs it creates point at the mock org's URL and token.
+ *
+ * This is not the fake Salesforce HTTP API. `test/mock-org/` serves REST, SOAP,
+ * Connect, and Metadata. `fake-sf` only replaces the CLI those providers shell
+ * out to (`sf org display`, scratch-org lifecycle, jwt login, project deploy).
+ * The two meet at the instance URL and access token the CLI prints and the
+ * HTTP mock accepts. Folding them together would hide that split.
  */
 const SCRIPT = `#!/usr/bin/env node
 const fs = require("node:fs");
