@@ -16,6 +16,7 @@ import {
   ExternalCredentialSecretResource,
 } from "./ExternalCredentialSecret.js";
 import { NamedCredential, NamedCredentialProvider } from "./NamedCredential.js";
+import { DataSeedResource, DataSeedProvider } from "./DataSeed.js";
 import { Org, OrgProvider } from "./Org.js";
 import { PermissionSetAssignment, PermissionSetAssignmentProvider } from "./PermissionSetAssignment.js";
 import { PermissionSetLicenseAssign, PermissionSetLicenseAssignProvider } from "./PermissionSetLicenseAssign.js";
@@ -40,6 +41,7 @@ export const providers = () =>
     Provider.collection([
       Org,
       ScratchOrg,
+      DataSeedResource,
       CspTrustedSite,
       CorsAllowedOrigin,
       IframeWhiteListUrl,
@@ -60,6 +62,7 @@ export const providers = () =>
       Layer.mergeAll(
         OrgProvider,
         ScratchOrgProvider,
+        DataSeedProvider,
         CspTrustedSiteProvider,
         CorsAllowedOriginProvider,
         IframeWhiteListUrlProvider,

@@ -135,6 +135,36 @@ const scratch = yield* Salesforce.ScratchOrg("Scratch", {
 
 Pushing source is not this provider's job. `examples/scratch-org.ts` runs `sf project deploy start` with Alchemy's `Command.Exec`, and feeds its output into later resources so they wait for the deploy.
 
+### `DataSeed`
+
+Seed a scratch org with named groups of related records. Pass both outputs from the same `ScratchOrg`. Before writing, the provider queries the authenticated organization's ID, sandbox flag and trial expiration. It requires a matching ID, `IsSandbox = true` and a populated expiration date. There is no bypass.
+
+```ts
+const seed = yield* Salesforce.DataSeed("PreviewData", {
+  targetOrg: scratch.alias,
+  orgId: scratch.orgId,
+  seed: 42,
+  recipe: {
+    customer: { object: "Account", fields: { Name: "Preview Manufacturing" } },
+    people: {
+      object: "Contact",
+      count: 3,
+      fields: ({ faker }) => ({
+        LastName: faker.person.lastName(),
+        AccountId: Salesforce.seedRef("customer"),
+      }),
+    },
+  },
+});
+```
+
+`seedRef(group, index)` addresses a zero-based record within a group and defaults to index zero. Groups can appear in any order. Missing references and cycles fail before writes. Generators receive the record index and a recipe-local seeded Faker instance with a fixed reference date. Use pure generators to keep plans repeatable. Field names are Salesforce API names and custom fields must already exist. [Complete scratch-org example](examples/scratch-org-seed.ts).
+
+- **Apply.** A connected single-root recipe within Salesforce's 500-node, 15-level and 15-object-type limits uses one atomic Composite Graph. Other recipes use all-or-none sObject Collections of up to 200 records per object and dependency level. [Salesforce graph limits](https://developer.salesforce.com/docs/platform/api-rest/guide/resources-composite-graph-limits.html).
+- **State.** Alchemy persists the alias and org ID for safe routing, a digest of the evaluated recipe, numeric seed, counts and every inserted ID grouped by dependency level. Field values and generator functions stay in memory. Tracking every ID lets destroy target the exact fixtures, including when unrelated records have identical field values.
+- **Redeploy.** Identical materialized content and seed produce a no-op. Changing either replaces the fixtures, deleting children before parents. Destroy tolerates missing records, a deleted org reported by Salesforce, or an alias reassigned to another org. An unchanged recipe leaves manual edits alone.
+- **Recovery.** After a reported batch failure the provider attempts to remove earlier successful batches. If Salesforce commits a request but its response or the subsequent Alchemy state write is lost, some IDs can be unknown. Recreate the disposable scratch org before retrying in that case. Keep unrelated records independent of fixtures to avoid Salesforce cascade or restricted-delete behavior.
+
 ### `CspTrustedSite`
 
 REST sObject, not a metadata zip. At least one directive must be true. `isActive` is required so a deploy cannot quietly flip an existing site. Field changes, including the developer name, are patched in place. The Salesforce id is the stable attribute. An existing row with the same developer name is adopted and patched.

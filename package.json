@@ -52,5 +52,8 @@
     "salesforce",
     "infrastructure-as-code",
     "effect"
-  ]
+  ],
+  "dependencies": {
+    "@faker-js/faker": "10.6.0"
+  }
 }

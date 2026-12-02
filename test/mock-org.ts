@@ -132,6 +132,8 @@ interface StoredLicenseAssignment {
 }
 
 export interface MockOrg {
+  seedOrganization: { Id: string; IsSandbox: boolean; TrialExpirationDate: string | null };
+  seedRecords: Map<string, Record<string, unknown>>;
   readonly url: string;
   readonly requests: RecordedRequest[];
   reset(): void;
@@ -443,6 +445,14 @@ export const startMockOrg = async (options: MockOrgOptions = {}): Promise<MockOr
   const deployResults = new Map<string, Record<string, unknown>>();
   let rotateConsumerKeyOnDeploy = false;
   const orgId = options.orgId ?? "00DMOCK000000001";
+  const seedOrganization = { Id: orgId, IsSandbox: true, TrialExpirationDate: "2028-01-01" as string | null };
+  const seedRecords = new Map<string, Record<string, unknown>>();
+  let seedCounter = 0;
+  const insertSeed = (record: Record<string, unknown>) => {
+    const id = String(++seedCounter).padStart(15, "0");
+    seedRecords.set(id, record);
+    return id;
+  };
   let rejectRemoteDelete = false;
   let echoCredentialFailure = false;
   let rejectUnstoredCredentialPut = false;
@@ -471,6 +481,8 @@ export const startMockOrg = async (options: MockOrgOptions = {}): Promise<MockOr
   };
 
   const reset = (): void => {
+    seedRecords.clear();
+    Object.assign(seedOrganization, { Id: orgId, IsSandbox: true, TrialExpirationDate: "2028-01-01" });
     sites.clear();
     users.clear();
     permissionSets.clear();
@@ -680,6 +692,7 @@ export const startMockOrg = async (options: MockOrgOptions = {}): Promise<MockOr
 
   const queryRows = (soql: string): Record<string, unknown>[] => {
     const name = objectName(soql);
+    if (name === "Organization") return [seedOrganization];
     const conditions = parseWhere(soql);
     if (name === "CspTrustedSite") {
       return [...sites.values()].map(siteRecord).filter((record) => matches(record, conditions));
@@ -995,6 +1008,40 @@ export const startMockOrg = async (options: MockOrgOptions = {}): Promise<MockOr
             organization_id: options.orgId ?? "00DMOCK000000001",
             preferred_username: options.username ?? "user@example.com",
           });
+          return;
+        }
+        if (url.pathname.endsWith("/composite/graph")) {
+          const body = JSON.parse(await readBody(request));
+          requests.push({ method: "POST", resource: "graph", body });
+          const refs = new Map<string, string>();
+          const replies = body.graphs[0].compositeRequest.map((row: { referenceId: string; body: Record<string, unknown> }) => {
+            const fields = Object.fromEntries(Object.entries(row.body).map(([k, v]) => {
+              const ref = typeof v === "string" && /^@\{(r\d+)\.id\}$/.exec(v);
+              if (ref && !refs.has(ref[1])) throw new Error("Unresolved graph reference");
+              return [k, ref ? refs.get(ref[1]) : v];
+            }));
+            const id = insertSeed(fields);
+            refs.set(row.referenceId, id);
+            return { referenceId: row.referenceId, body: { id }, httpStatusCode: 201 };
+          });
+          send(response, 200, { graphs: [{ graphId: "seed", isSuccessful: true, graphResponse: { compositeResponse: replies.reverse() } }] });
+          return;
+        }
+        if (url.pathname.endsWith("/composite/sobjects")) {
+          if (request.method === "DELETE") {
+            const ids = url.searchParams.get("ids")!.split(",");
+            requests.push({ method: "DELETE", resource: "seed", body: ids });
+            send(response, 200, ids.map(id => seedRecords.delete(id) ? { id, success: true } :
+              { id, success: false, errors: [{ statusCode: "ENTITY_IS_DELETED" }] }));
+          } else {
+            const body = JSON.parse(await readBody(request));
+            requests.push({ method: "POST", resource: "seed", body });
+            if (body.records.some((r: Record<string, unknown>) => r.Name === "Reject this fixture")) {
+              send(response, 200, body.records.map(() => ({ success: false, errors: [{statusCode: "FIELD_CUSTOM_VALIDATION_EXCEPTION"}] })));
+            } else {
+              send(response, 200, body.records.map((r: Record<string, unknown>) => ({ id: insertSeed(r), success: true })));
+            }
+          }
           return;
         }
         const deployRoute = url.pathname.match(/^\/services\/data\/v[\d.]+\/metadata\/deployRequest(?:\/([^/]+))?$/);
@@ -2495,6 +2542,7 @@ export const startMockOrg = async (options: MockOrgOptions = {}): Promise<MockOr
       setupAccess.set(id, { Id: id, ParentId: parentId, SetupEntityId: setupEntityId });
       return id;
     },
+    seedRecords, seedOrganization,
     setEchoCredentialFailure: (echo) => {
       echoCredentialFailure = echo;
     },
