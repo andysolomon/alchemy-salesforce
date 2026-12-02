@@ -2,6 +2,7 @@ import * as Provider from "alchemy/Provider";
 import * as Layer from "effect/Layer";
 import { CspTrustedSite, CspTrustedSiteProvider } from "./CspTrustedSite.js";
 import { OrgDirectoryLive } from "./connection.js";
+import { CorsAllowedOrigin, CorsAllowedOriginProvider } from "./CorsAllowedOrigin.js";
 import { ExternalClientAppProvider, ExternalClientAppResource } from "./ExternalClientApp.js";
 import { ExternalCredential, ExternalCredentialProvider } from "./ExternalCredential.js";
 import {
@@ -15,7 +16,12 @@ import {
 import { NamedCredential, NamedCredentialProvider } from "./NamedCredential.js";
 import { Org, OrgProvider } from "./Org.js";
 import { PermissionSetAssignment, PermissionSetAssignmentProvider } from "./PermissionSetAssignment.js";
+import {
+  PermissionSetGroupAssignment,
+  PermissionSetGroupAssignmentProvider,
+} from "./PermissionSetGroupAssignment.js";
 import { RemoteSiteSetting, RemoteSiteSettingProvider } from "./RemoteSiteSetting.js";
+import { ScratchOrg, ScratchOrgProvider } from "./ScratchOrg.js";
 
 /**
  * Same shape as Alchemy's built-in bundles (`Cloudflare.providers()`).
@@ -29,8 +35,11 @@ export const providers = () =>
     Providers,
     Provider.collection([
       Org,
+      ScratchOrg,
       CspTrustedSite,
+      CorsAllowedOrigin,
       PermissionSetAssignment,
+      PermissionSetGroupAssignment,
       RemoteSiteSetting,
       ExternalClientAppResource,
       ExternalCredential,
@@ -42,8 +51,11 @@ export const providers = () =>
     Layer.provideMerge(
       Layer.mergeAll(
         OrgProvider,
+        ScratchOrgProvider,
         CspTrustedSiteProvider,
+        CorsAllowedOriginProvider,
         PermissionSetAssignmentProvider,
+        PermissionSetGroupAssignmentProvider,
         RemoteSiteSettingProvider,
         ExternalClientAppProvider,
         ExternalCredentialProvider,
