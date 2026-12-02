@@ -11,8 +11,9 @@ import {
   GRAPH_MAX_GRAPHS,
   GRAPH_MAX_NODES,
 } from "./limits.js";
-import { runQuery } from "./query.js";
+import { isQueryPath, runQuery } from "./query.js";
 import { handleSObject } from "./rest-sobjects.js";
+import type { SObjectHandler } from "./sobjects/handler.js";
 import type { SfRecord } from "./store.js";
 
 interface GraphNode {
@@ -27,7 +28,8 @@ interface GraphRequest {
   readonly compositeRequest?: readonly GraphNode[];
 }
 
-const REFERENCE = /^@\{(r\d+)\.id\}$/;
+/** `@{referenceId.id}`. A reference ID is any run of letters, digits, and underscores. */
+const REFERENCE = /^@\{(\w+)\.id\}$/;
 
 const referenceIn = (value: unknown): string | undefined =>
   typeof value === "string" ? REFERENCE.exec(value)?.[1] : undefined;
@@ -93,25 +95,31 @@ const sobjectInUrl = (url: string | undefined): string | undefined =>
 
 const limitError = (message: string): ApiResult => apiError(400, "COMPOSITE_LIMIT_EXCEEDED", message);
 
-const resolveValue = (value: unknown, refs: ReadonlyMap<string, string>): unknown => {
-  if (typeof value === "string") {
-    const ref = REFERENCE.exec(value);
-    if (ref?.[1] !== undefined) {
-      const id = refs.get(ref[1]);
+/** `body` with each reference replaced by its record Id, or the first reference no earlier node created. */
+const resolveBody = (
+  body: SfRecord,
+  refs: ReadonlyMap<string, string>,
+): { readonly fields: SfRecord } | { readonly missing: string } => {
+  let missing: string | undefined;
+  const resolve = (value: unknown): unknown => {
+    const ref = referenceIn(value);
+    if (ref !== undefined) {
+      const id = refs.get(ref);
       if (id === undefined) {
-        throw new Error("Unresolved graph reference");
+        missing ??= ref;
       }
       return id;
     }
+    if (Array.isArray(value)) {
+      return value.map(resolve);
+    }
+    if (value !== null && typeof value === "object") {
+      return Object.fromEntries(Object.entries(value as SfRecord).map(([key, entry]) => [key, resolve(entry)]));
+    }
     return value;
-  }
-  if (Array.isArray(value)) {
-    return value.map((entry) => resolveValue(entry, refs));
-  }
-  if (value !== null && typeof value === "object") {
-    return Object.fromEntries(Object.entries(value as SfRecord).map(([key, entry]) => [key, resolveValue(entry, refs)]));
-  }
-  return value;
+  };
+  const fields = resolve(body) as SfRecord;
+  return missing === undefined ? { fields } : { missing };
 };
 
 const halted = {
@@ -119,59 +127,89 @@ const halted = {
   message: "The transaction was rolled back since another operation in the same transaction failed.",
 };
 
-const graphNodeError = (node: GraphNode, ctx: OrgContext): { errorCode: string; message: string; fields?: string[] } | undefined => {
+interface GraphError {
+  readonly errorCode: string;
+  readonly message: string;
+  readonly fields?: string[];
+}
+
+/** The sObject a node creates, or why Salesforce would refuse the node. */
+const graphTarget = (
+  node: GraphNode,
+  ctx: OrgContext,
+): { readonly handler: SObjectHandler } | { readonly error: GraphError } => {
   const type = sobjectInUrl(node.url);
   if (type === undefined) {
-    return { errorCode: "NOT_FOUND", message: "The requested resource does not exist" };
+    return { error: { errorCode: "NOT_FOUND", message: "The requested resource does not exist" } };
   }
   const handler = ctx.handlers.get(type);
   if (handler === undefined) {
-    return { errorCode: "INVALID_TYPE", message: `sObject type '${type}' is not supported.` };
+    return { error: { errorCode: "INVALID_TYPE", message: `sObject type '${type}' is not supported.` } };
   }
   if (node.body?.Name === "Reject this fixture") {
     return {
-      errorCode: "FIELD_CUSTOM_VALIDATION_EXCEPTION",
-      message: `Fixture_Name rule refused ${String(node.body.Name)}`,
+      error: {
+        errorCode: "FIELD_CUSTOM_VALIDATION_EXCEPTION",
+        message: `Fixture_Name rule refused ${String(node.body.Name)}`,
+      },
     };
   }
   if (node.body !== undefined) {
     const unknown = firstUnknownField(handler.fields, node.body, handler.allowCustomFields === true);
     if (unknown !== undefined) {
-      return { errorCode: "INVALID_FIELD", message: unknownFieldMessage(type, unknown), fields: [unknown] };
+      return { error: { errorCode: "INVALID_FIELD", message: unknownFieldMessage(type, unknown), fields: [unknown] } };
     }
   }
-  return undefined;
+  return { handler };
 };
 
+/**
+ * One graph is one transaction. Rows are staged and stored only after every
+ * node is valid and every reference resolves, so a failed graph leaves nothing.
+ */
 const executeGraph = (ctx: OrgContext, graph: GraphRequest): Record<string, unknown> => {
   const nodes = graph.compositeRequest ?? [];
   const graphId = typeof graph.graphId === "string" ? graph.graphId : "seed";
-  const problem = nodes
-    .map((node) => ({ node, error: graphNodeError(node, ctx) }))
-    .find((entry) => entry.error !== undefined);
-  if (problem !== undefined) {
-    return {
-      graphId,
-      isSuccessful: false,
-      graphResponse: {
-        compositeResponse: nodes.map((node) => ({
-          referenceId: node.referenceId,
-          httpStatusCode: 400,
-          body: [node === problem.node ? problem.error : halted],
-        })),
-      },
-    };
+  const failed = (cause: GraphNode, error: GraphError): Record<string, unknown> => ({
+    graphId,
+    isSuccessful: false,
+    graphResponse: {
+      compositeResponse: nodes.map((node) => ({
+        referenceId: node.referenceId,
+        httpStatusCode: 400,
+        body: [node === cause ? error : halted],
+      })),
+    },
+  });
+  const creates: { readonly node: GraphNode; readonly handler: SObjectHandler }[] = [];
+  for (const node of nodes) {
+    const target = graphTarget(node, ctx);
+    if ("error" in target) {
+      return failed(node, target.error);
+    }
+    creates.push({ node, handler: target.handler });
   }
   const refs = new Map<string, string>();
-  const replies = nodes.map((node) => {
-    const fields = resolveValue(node.body ?? {}, refs) as SfRecord;
-    const id = ctx.nextSeedId();
-    ctx.seedRecords.set(id, fields);
+  const staged: { readonly sobject: string; readonly id: string; readonly fields: SfRecord }[] = [];
+  const replies: { referenceId: string | undefined; body: { id: string }; httpStatusCode: number }[] = [];
+  for (const { node, handler } of creates) {
+    const resolved = resolveBody(node.body ?? {}, refs);
+    if ("missing" in resolved) {
+      return failed(node, {
+        errorCode: "PROCESSING_HALTED",
+        message: `Invalid reference specified. No value for ${resolved.missing}.id found in ${resolved.missing}.`,
+      });
+    }
+    const id = ctx.store.nextId(handler.idPrefix);
+    staged.push({ sobject: handler.name, id, fields: resolved.fields });
     if (node.referenceId !== undefined) {
       refs.set(node.referenceId, id);
     }
-    return { referenceId: node.referenceId, body: { id }, httpStatusCode: 201 };
-  });
+    replies.push({ referenceId: node.referenceId, body: { id }, httpStatusCode: 201 });
+  }
+  for (const row of staged) {
+    ctx.seedRecords.add(row.sobject, row.id, row.fields);
+  }
   // Reversed on purpose: callers must match referenceId, not array order.
   replies.reverse();
   return { graphId, isSuccessful: true, graphResponse: { compositeResponse: replies } };
@@ -236,27 +274,35 @@ interface ItemError {
   readonly fields: readonly string[];
 }
 
-const collectionError = (record: SfRecord, ctx: OrgContext): ItemError | undefined => {
+/** The sObject and columns of one Collections record, or why Salesforce would refuse it. */
+const collectionTarget = (
+  record: SfRecord,
+  ctx: OrgContext,
+): { readonly handler: SObjectHandler; readonly fields: SfRecord } | { readonly error: ItemError } => {
   if (record.Name === "Reject this fixture") {
     return {
-      statusCode: "FIELD_CUSTOM_VALIDATION_EXCEPTION",
-      message: `Fixture_Name rule refused ${String(record.Name)}`,
-      fields: ["Name"],
+      error: {
+        statusCode: "FIELD_CUSTOM_VALIDATION_EXCEPTION",
+        message: `Fixture_Name rule refused ${String(record.Name)}`,
+        fields: ["Name"],
+      },
     };
   }
   const type = recordType(record);
   if (type === undefined) {
-    return { statusCode: "INVALID_INPUT", message: "Each record needs an attributes type.", fields: [] };
+    return { error: { statusCode: "INVALID_INPUT", message: "Each record needs an attributes type.", fields: [] } };
   }
   const handler = ctx.handlers.get(type);
   if (handler === undefined) {
-    return { statusCode: "INVALID_TYPE", message: `sObject type '${type}' is not supported.`, fields: [] };
+    return { error: { statusCode: "INVALID_TYPE", message: `sObject type '${type}' is not supported.`, fields: [] } };
   }
   const unknown = firstUnknownField(handler.fields, record, handler.allowCustomFields === true);
   if (unknown !== undefined) {
-    return { statusCode: "INVALID_FIELD", message: unknownFieldMessage(type, unknown), fields: [unknown] };
+    return { error: { statusCode: "INVALID_FIELD", message: unknownFieldMessage(type, unknown), fields: [unknown] } };
   }
-  return undefined;
+  // `attributes` names the type. It is not a column.
+  const fields = Object.fromEntries(Object.entries(record).filter(([key]) => key !== "attributes"));
+  return { handler, fields };
 };
 
 const rolledBack = {
@@ -289,11 +335,12 @@ export const handleCollections = (ctx: OrgContext, method: string, url: URL, bod
     }
     return {
       status: 200,
-      body: ids.map((id) =>
-        ctx.seedRecords.delete(id)
+      body: ids.map((id) => {
+        const sobject = ctx.store.typeOf(id);
+        return sobject !== undefined && ctx.store.remove(sobject, id)
           ? { id, success: true }
-          : { id, success: false, errors: [{ statusCode: "ENTITY_IS_DELETED" }] },
-      ),
+          : { id, success: false, errors: [{ statusCode: "ENTITY_IS_DELETED" }] };
+      }),
     };
   }
   const body = JSON.parse(bodyText) as { allOrNone?: boolean; records?: SfRecord[] };
@@ -317,14 +364,13 @@ export const handleCollections = (ctx: OrgContext, method: string, url: URL, bod
       `The maximum number of sObject type chunks in one sObject Collections request is ${COLLECTIONS_MAX_CHUNKS}.`,
     );
   }
-  const errors = records.map((record) => collectionError(record, ctx));
-  const failed = errors.findIndex((error) => error !== undefined);
-  if (failed >= 0 && body.allOrNone === true) {
+  const targets = records.map((record) => collectionTarget(record, ctx));
+  if (body.allOrNone === true && targets.some((target) => "error" in target)) {
     return {
       status: 200,
-      body: errors.map((error) => ({
+      body: targets.map((target) => ({
         success: false,
-        errors: [error ?? rolledBack],
+        errors: ["error" in target ? target.error : rolledBack],
       })),
     };
   }
@@ -347,26 +393,15 @@ export const handleCollections = (ctx: OrgContext, method: string, url: URL, bod
   }
   return {
     status: 200,
-    body: records.map((record, index) => {
-      const error = errors[index];
-      if (error !== undefined) {
-        return { success: false, errors: [error] };
+    body: targets.map((target) => {
+      if ("error" in target) {
+        return { success: false, errors: [target.error] };
       }
-      const id = ctx.nextSeedId();
-      ctx.seedRecords.set(id, record);
+      const id = ctx.store.nextId(target.handler.idPrefix);
+      ctx.seedRecords.add(target.handler.name, id, target.fields);
       return { id, success: true, errors: [] };
     }),
   };
-};
-
-const subrequestKind = (url: string): "query" | "collections" | "other" => {
-  if (/\/query\/?$/i.test(url.split("?")[0] ?? url) || url.includes("/query?")) {
-    return "query";
-  }
-  if (url.includes("/composite/sobjects")) {
-    return "collections";
-  }
-  return "other";
 };
 
 interface Subrequest {
@@ -376,12 +411,67 @@ interface Subrequest {
   readonly body?: unknown;
 }
 
-/** Plain Composite resource: 25 subrequests, at most 5 queries or collections. */
+const subrequestUrl = (subrequest: Subrequest): URL => new URL(subrequest.url ?? "", "http://127.0.0.1");
+
+/** Query, QueryAll, and sObject Collections share one cap of five per Composite request. */
+const subrequestKind = (pathname: string): "query" | "collections" | "other" => {
+  if (isQueryPath(pathname)) {
+    return "query";
+  }
+  if (/\/composite\/sobjects\/?$/.test(pathname)) {
+    return "collections";
+  }
+  return "other";
+};
+
+const runSubrequest = (ctx: OrgContext, subrequest: Subrequest): ApiResult => {
+  const method = subrequest.method ?? "GET";
+  const path = subrequestUrl(subrequest);
+  const kind = subrequestKind(path.pathname);
+  if (kind === "query") {
+    const soql = path.searchParams.get("q");
+    return soql === null ? apiError(400, "MALFORMED_QUERY", "Missing q") : runQuery(ctx, soql);
+  }
+  if (kind === "collections") {
+    return (
+      handleCollections(ctx, method, path, subrequest.body === undefined ? "{}" : JSON.stringify(subrequest.body)) ??
+      apiError(404, "NOT_FOUND", "The requested resource does not exist")
+    );
+  }
+  const match = path.pathname.match(/\/sobjects\/(\w+)(?:\/([A-Za-z0-9]+))?$/);
+  if (match?.[1] === undefined) {
+    return apiError(404, "NOT_FOUND", `No route ${path.pathname}`);
+  }
+  const payload =
+    subrequest.body !== null && typeof subrequest.body === "object" && !Array.isArray(subrequest.body)
+      ? (subrequest.body as SfRecord)
+      : undefined;
+  return handleSObject(ctx, method, match[1], match[2], payload, path.pathname.includes("/tooling/"));
+};
+
+/** Everything a subrequest can write, so an `allOrNone` Composite can undo it. */
+const checkpoint = (ctx: OrgContext): (() => void) => {
+  const rows = ctx.store.snapshot();
+  const secrets = new Map(ctx.auth.secrets);
+  return () => {
+    ctx.store.restore(rows);
+    ctx.auth.secrets.clear();
+    for (const [id, secret] of secrets) {
+      ctx.auth.secrets.set(id, secret);
+    }
+  };
+};
+
+/**
+ * Plain Composite resource: 25 subrequests, at most 5 queries or collections.
+ * With `allOrNone`, the first failed subrequest rolls back the ones before it
+ * and the rest are not run.
+ */
 export const handleComposite = (ctx: OrgContext, url: URL, bodyText: string): ApiResult | undefined => {
   if (!/\/composite\/?$/.test(url.pathname)) {
     return undefined;
   }
-  const body = JSON.parse(bodyText) as { compositeRequest?: Subrequest[] };
+  const body = JSON.parse(bodyText) as { allOrNone?: boolean; compositeRequest?: Subrequest[] };
   const requests = Array.isArray(body.compositeRequest) ? body.compositeRequest : [];
   ctx.requests.push({ method: "POST", resource: "composite", body });
   const fault = ctx.faults.take({ method: "POST", resource: "composite", body });
@@ -391,48 +481,30 @@ export const handleComposite = (ctx: OrgContext, url: URL, bodyText: string): Ap
   if (requests.length > COMPOSITE_MAX_SUBREQUESTS) {
     return limitError(`The maximum number of subrequests in a composite request is ${COMPOSITE_MAX_SUBREQUESTS}.`);
   }
-  const heavy = requests.filter((subrequest) => subrequestKind(subrequest.url ?? "") !== "other").length;
+  const heavy = requests.filter((subrequest) => subrequestKind(subrequestUrl(subrequest).pathname) !== "other").length;
   if (heavy > COMPOSITE_MAX_QUERY_SUBREQUESTS) {
     return limitError(
       `The maximum number of query or sObject Collections subrequests in a composite request is ${COMPOSITE_MAX_QUERY_SUBREQUESTS}.`,
     );
   }
-  const compositeResponse = requests.map((subrequest) => {
-    const method = subrequest.method ?? "GET";
-    const target = subrequest.url ?? "";
-    const path = target.startsWith("http") ? new URL(target) : new URL(target, "http://127.0.0.1");
-    let result: ApiResult;
-    const kind = subrequestKind(target);
-    if (kind === "query") {
-      const soql = path.searchParams.get("q");
-      result =
-        soql === null
-          ? apiError(400, "MALFORMED_QUERY", "Missing q")
-          : runQuery(ctx, soql);
-    } else if (kind === "collections") {
-      result =
-        handleCollections(
-          ctx,
-          method,
-          path,
-          subrequest.body === undefined ? "{}" : JSON.stringify(subrequest.body),
-        ) ?? apiError(404, "NOT_FOUND", "The requested resource does not exist");
-    } else {
-      const match = path.pathname.match(/\/sobjects\/(\w+)(?:\/([A-Za-z0-9]+))?$/);
-      if (match?.[1] === undefined) {
-        result = apiError(404, "NOT_FOUND", `No route ${path.pathname}`);
-      } else {
-        const payload =
-          subrequest.body !== null && typeof subrequest.body === "object" && !Array.isArray(subrequest.body)
-            ? (subrequest.body as SfRecord)
-            : undefined;
-        result = handleSObject(ctx, method, match[1], match[2], payload, path.pathname.includes("/tooling/"));
-      }
+  const rollBack = checkpoint(ctx);
+  const results: ApiResult[] = [];
+  let failedAt: number | undefined;
+  for (const [index, subrequest] of requests.entries()) {
+    const result = runSubrequest(ctx, subrequest);
+    results.push(result);
+    if (body.allOrNone === true && result.status >= 400) {
+      rollBack();
+      failedAt = index;
+      break;
     }
+  }
+  const compositeResponse = requests.map((subrequest, index) => {
+    const result = failedAt === undefined || index === failedAt ? results[index] : undefined;
     return {
-      body: result.body,
+      body: result === undefined ? [halted] : result.body,
       httpHeaders: {},
-      httpStatusCode: result.status,
+      httpStatusCode: result === undefined ? 400 : result.status,
       referenceId: subrequest.referenceId,
     };
   });

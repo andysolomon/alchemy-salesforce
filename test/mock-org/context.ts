@@ -1,7 +1,7 @@
 import type { Faults } from "./faults.js";
 import type { MetadataState } from "./metadata.js";
 import type { ConnectState } from "./connect-credentials.js";
-import type { RecordStore, SfRecord } from "./store.js";
+import type { RecordStore, SeedRecords, SfRecord } from "./store.js";
 import type { SObjectHandler } from "./sobjects/handler.js";
 
 export interface RecordedRequest {
@@ -33,8 +33,7 @@ export interface OrgContext {
   readonly orgId: string;
   readonly username: string;
   readonly seedOrganization: { Id: string; IsSandbox: boolean; TrialExpirationDate: string | null };
-  readonly seedRecords: Map<string, SfRecord>;
-  nextSeedId(): string;
+  readonly seedRecords: SeedRecords;
   pageSize: number;
   readonly pages: Map<string, readonly SfRecord[]>;
   readonly metadata: MetadataState;

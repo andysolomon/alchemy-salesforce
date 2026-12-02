@@ -241,4 +241,160 @@ describe("mock org", () => {
     expect(heavy.status).toBe(400);
     expect(JSON.stringify(await heavy.json())).toContain("5");
   });
+
+  const query = async (org: MockOrg, soql: string) => {
+    const response = await fetch(`${org.url}/services/data/v68.0/query?q=${encodeURIComponent(soql)}`, {
+      headers: auth,
+    });
+    return (await response.json()) as { totalSize: number; records: Record<string, unknown>[] };
+  };
+
+  const account = (referenceId: string, body: Record<string, unknown>) => ({
+    referenceId,
+    method: "POST",
+    url: "/services/data/v68.0/sobjects/Account",
+    body,
+  });
+
+  it("shows records created through Collections and Graph to SOQL", async () => {
+    org = await startMockOrg();
+    const created = await post(org, "/services/data/v68.0/composite/sobjects", {
+      allOrNone: true,
+      records: [{ attributes: { type: "Account" }, Name: "From collections" }],
+    });
+    const [{ id }] = (await created.json()) as [{ id: string }];
+    await post(org, "/services/data/v68.0/composite/graph", {
+      graphs: [{ graphId: "g", compositeRequest: [account("parent", { Name: "From graph" })] }],
+    });
+
+    const rows = await query(org, "SELECT Id, Name FROM Account ORDER BY Name");
+    expect(rows.records.map((row) => row.Name)).toEqual(["From collections", "From graph"]);
+    expect(rows.records[0]?.Id).toBe(id);
+    expect(org.seedRecords.get(id)).toEqual({ Id: id, Name: "From collections" });
+    expect(org.list("Account")).toHaveLength(2);
+
+    const removed = await fetch(`${org.url}/services/data/v68.0/composite/sobjects?ids=${id}`, {
+      method: "DELETE",
+      headers: auth,
+    });
+    expect(await removed.json()).toEqual([{ id, success: true }]);
+    expect((await query(org, "SELECT Id FROM Account")).totalSize).toBe(1);
+    expect(org.seedRecords.has(id)).toBe(false);
+  });
+
+  it("counts graph depth through any valid reference ID and resolves it", async () => {
+    org = await startMockOrg();
+    const chain = (length: number) =>
+      Array.from({ length }, (_, index) =>
+        account(
+          `account_${index}`,
+          index === 0 ? { Name: "n0" } : { Name: `n${index}`, ParentId: `@{account_${index - 1}.id}` },
+        ),
+      );
+
+    const deep = await post(org, "/services/data/v68.0/composite/graph", {
+      graphs: [{ graphId: "deep", compositeRequest: chain(GRAPH_MAX_DEPTH + 1) }],
+    });
+    expect(deep.status).toBe(400);
+    expect(await deep.json()).toEqual([expect.objectContaining({ errorCode: "COMPOSITE_LIMIT_EXCEEDED" })]);
+    expect(org.list("Account")).toHaveLength(0);
+
+    const accepted = await post(org, "/services/data/v68.0/composite/graph", {
+      graphs: [{ graphId: "ok", compositeRequest: chain(2) }],
+    });
+    expect(accepted.status).toBe(200);
+    const [parent, child] = (await query(org, "SELECT Id, ParentId FROM Account ORDER BY Name")).records;
+    expect(child?.ParentId).toBe(parent?.Id);
+  });
+
+  it("stores nothing when a graph reference does not resolve", async () => {
+    org = await startMockOrg();
+    const response = await post(org, "/services/data/v68.0/composite/graph", {
+      graphs: [
+        {
+          graphId: "broken",
+          compositeRequest: [account("r0", { Name: "Parent" }), account("r1", { Name: "Child", ParentId: "@{r9.id}" })],
+        },
+        { graphId: "fine", compositeRequest: [account("r0", { Name: "Other graph" })] },
+      ],
+    });
+    expect(response.status).toBe(200);
+    const body = (await response.json()) as {
+      graphs: {
+        isSuccessful: boolean;
+        graphResponse: { compositeResponse: { referenceId: string; httpStatusCode: number; body: unknown }[] };
+      }[];
+    };
+    expect(body.graphs.map((graph) => graph.isSuccessful)).toEqual([false, true]);
+    expect(body.graphs[0]?.graphResponse.compositeResponse).toEqual([
+      {
+        referenceId: "r0",
+        httpStatusCode: 400,
+        body: [expect.objectContaining({ errorCode: "PROCESSING_HALTED" })],
+      },
+      {
+        referenceId: "r1",
+        httpStatusCode: 400,
+        body: [
+          {
+            errorCode: "PROCESSING_HALTED",
+            message: "Invalid reference specified. No value for r9.id found in r9.",
+          },
+        ],
+      },
+    ]);
+    expect(org.list("Account").map((row) => row.Name)).toEqual(["Other graph"]);
+  });
+
+  it("rolls back an allOrNone Composite request when a subrequest fails", async () => {
+    org = await startMockOrg();
+    const compositeRequest = [
+      account("good", { Name: "Kept only without allOrNone" }),
+      account("bad", { Name: "Bad", NotAField: true }),
+      account("after", { Name: "Never run under allOrNone" }),
+    ];
+
+    const atomic = await post(org, "/services/data/v68.0/composite", { allOrNone: true, compositeRequest });
+    expect(atomic.status).toBe(200);
+    const atomicBody = (await atomic.json()) as {
+      compositeResponse: { referenceId: string; httpStatusCode: number; body: { errorCode: string }[] }[];
+    };
+    expect(
+      atomicBody.compositeResponse.map((entry) => [entry.referenceId, entry.httpStatusCode, entry.body[0]?.errorCode]),
+    ).toEqual([
+      ["good", 400, "PROCESSING_HALTED"],
+      ["bad", 400, "INVALID_FIELD"],
+      ["after", 400, "PROCESSING_HALTED"],
+    ]);
+    expect(org.list("Account")).toHaveLength(0);
+
+    const partial = await post(org, "/services/data/v68.0/composite", { compositeRequest });
+    const partialBody = (await partial.json()) as { compositeResponse: { httpStatusCode: number }[] };
+    expect(partialBody.compositeResponse.map((entry) => entry.httpStatusCode)).toEqual([201, 400, 201]);
+    expect(org.list("Account")).toHaveLength(2);
+  });
+
+  it("counts QueryAll toward the Composite query limit and runs it", async () => {
+    org = await startMockOrg();
+    org.seed("Account", { Name: "Existing" });
+    const queryAll = (count: number) =>
+      Array.from({ length: count }, (_, index) => ({
+        method: "GET",
+        url: `/services/data/v68.0/queryAll?q=${encodeURIComponent("SELECT Id FROM Account")}`,
+        referenceId: `q${index}`,
+      }));
+
+    const heavy = await post(org, "/services/data/v68.0/composite", { compositeRequest: queryAll(6) });
+    expect(heavy.status).toBe(400);
+    expect(await heavy.json()).toEqual([expect.objectContaining({ errorCode: "COMPOSITE_LIMIT_EXCEEDED" })]);
+
+    const allowed = await post(org, "/services/data/v68.0/composite", { compositeRequest: queryAll(5) });
+    expect(allowed.status).toBe(200);
+    const body = (await allowed.json()) as {
+      compositeResponse: { httpStatusCode: number; body: { totalSize: number } }[];
+    };
+    expect(body.compositeResponse.map((entry) => [entry.httpStatusCode, entry.body.totalSize])).toEqual(
+      Array.from({ length: 5 }, () => [200, 1]),
+    );
+  });
 });

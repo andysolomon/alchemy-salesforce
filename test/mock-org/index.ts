@@ -17,10 +17,10 @@ import {
   seedExternalClientApp,
   type ExternalClientAppSeed,
 } from "./metadata.js";
-import { runQuery, writePage } from "./query.js";
+import { isQueryPath, runQuery, writePage } from "./query.js";
 import { handleSObject } from "./rest-sobjects.js";
 import { handlerMap } from "./sobjects/index.js";
-import { RecordStore, type SfRecord } from "./store.js";
+import { RecordStore, SeedRecords, type SfRecord } from "./store.js";
 
 export type { FailNext } from "./faults.js";
 export type { RecordedRequest } from "./context.js";
@@ -35,7 +35,8 @@ export interface MockOrgOptions {
 
 export interface MockOrg {
   seedOrganization: { Id: string; IsSandbox: boolean; TrialExpirationDate: string | null };
-  seedRecords: Map<string, Record<string, unknown>>;
+  /** Rows created through Composite Graph and sObject Collections, by Id. */
+  readonly seedRecords: SeedRecords;
   readonly url: string;
   readonly requests: RecordedRequest[];
   reset(): void;
@@ -197,9 +198,8 @@ export const startMockOrg = async (options: MockOrgOptions = {}): Promise<MockOr
   const orgId = options.orgId ?? "00DMOCK000000001";
   const username = options.username ?? "user@example.com";
   const seedOrganization = { Id: orgId, IsSandbox: true, TrialExpirationDate: "2028-01-01" as string | null };
-  const seedRecords = new Map<string, SfRecord>();
-  let seedCounter = 0;
   const store = new RecordStore();
+  const seedRecords = new SeedRecords(store);
   const faults = new Faults();
   const ctx: OrgContext = {
     requests: [],
@@ -210,7 +210,6 @@ export const startMockOrg = async (options: MockOrgOptions = {}): Promise<MockOr
     username,
     seedOrganization,
     seedRecords,
-    nextSeedId: () => String(++seedCounter).padStart(15, "0"),
     pageSize: 200,
     pages: new Map(),
     metadata: createMetadataState(),
@@ -606,7 +605,7 @@ const dispatch = async (ctx: OrgContext, request: IncomingMessage, response: Ser
       send(response, 200, writePage(ctx, rows));
       return;
     }
-    if (request.method === "GET" && url.pathname.endsWith("/query")) {
+    if (request.method === "GET" && isQueryPath(url.pathname)) {
       const soql = url.searchParams.get("q");
       if (soql === null) {
         writeResult(response, apiError(400, "MALFORMED_QUERY", "Missing q"));

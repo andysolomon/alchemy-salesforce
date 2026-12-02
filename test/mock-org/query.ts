@@ -32,6 +32,9 @@ export const writePage = (ctx: OrgContext, rows: readonly SfRecord[]): Record<st
   };
 };
 
+/** The Query and QueryAll resources. Nothing here is soft-deleted, so both return the same rows. */
+export const isQueryPath = (pathname: string): boolean => /\/query(?:All)?\/?$/i.test(pathname);
+
 export const runQuery = (ctx: OrgContext, soql: string): ApiResult => {
   try {
     const result = executeSoql(soql, (name) => rowsFor(ctx, name));
