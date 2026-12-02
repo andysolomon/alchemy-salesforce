@@ -1,6 +1,6 @@
 # alchemy-salesforce
 
-Alchemy provider for Salesforce org configuration. It manages scratch orgs, CSP trusted sites, CORS allowed origins, remote site settings, permission set and permission set group assignments, external client apps, external credentials, named credentials, credential secrets, and principal access.
+Alchemy provider for Salesforce org configuration. It manages scratch orgs, auth providers, CSP trusted sites, CORS allowed origins, remote site settings, permission set and permission set group assignments, external client apps, external credentials, named credentials, credential secrets, and principal access.
 
 Because Alchemy reads the org back, the same stack also gives you `alchemy drift` for Salesforce: a nightly job can report a trusted site, CORS origin, or credential that someone changed by hand in Setup.
 
@@ -92,6 +92,7 @@ See `examples/single-org.ts` and `examples/multi-org.ts`.
 | `PermissionSetAssignment` | POST an assignment of an existing permission set to an existing user | DELETE that row (unassign) | SOQL. A new user or permission set is a replace |
 | `PermissionSetGroupAssignment` | POST a `PermissionSetAssignment` with `PermissionSetGroupId` | DELETE that row (unassign) | SOQL. A new user or group is a replace. `list` is empty |
 | `RemoteSiteSetting` | Tooling `RemoteProxy` via `FullName` + `Metadata` | DELETE, or deactivate when the API refuses DELETE | Tooling query on `SiteName` |
+| `AuthProvider` | REST sObject `AuthProvider`. `ConsumerSecret` is sent on create only | DELETE that row | SOQL, then sObject retrieve. `list` is the default org only |
 | `ExternalClientApp` | Metadata API deploy of the five External Client App parts. Check-only, then the real deploy | `deletionPolicy: "retain"` (default) drops state and leaves the org. `"delete"` deploys `destructiveChanges.xml` | SOQL `ExternalClientApplication` (`0xI`), then SOAP `readMetadata`. `list` is the default org only |
 | `ExternalCredential` | Connect REST `POST` / `PUT /named-credentials/external-credentials` | DELETE that developer name (404 is already gone) | GET by developer name. `list` is the default org only |
 | `NamedCredential` | Connect REST `POST` / `PUT /named-credentials/named-credential-setup` | DELETE that developer name | GET by developer name. `list` is the default org only |
@@ -208,6 +209,43 @@ const remoteSite = yield* Salesforce.RemoteSiteSetting("ExampleRemote", {
   disableProtocolSecurity: false,
 });
 ```
+
+### `AuthProvider`
+
+REST sObject `AuthProvider`. Create, update, delete, and query are supported. This is the Setup auth provider (Facebook, OpenID Connect, Salesforce, Apple, and the other `ProviderType` values), not an External Client App.
+
+`DeveloperName` is the URL suffix, at most 32 characters. `FriendlyName` is the label, at most 32 characters. `ConsumerKey`, `ConsumerSecret`, and Apple `EcKey` are accepted as a string or `Redacted.make(value)`. They are held in process memory for the apply. They are not resource props.
+
+State stores `consumerKeySha256`, `consumerSecretSha256`, and `ecKeySha256`. It does not store the key, the secret, the Apple key, or the metadata placeholder.
+
+`ConsumerSecret` is create-only. The object reference lists it as Create and Nillable, and says that after you set it you cannot change the value. A later deploy that passes a different secret fails before any write. Delete the row and create it again to use a new secret. An update of the label or the consumer key does not include `ConsumerSecret`.
+
+Metadata retrieve does not return the secret. If a consumer secret is defined, the export is the placeholder `Placeholder_Value`, not the secret and not an encrypted value. The provider treats that placeholder, and an all-asterisk mask, as "a secret exists, but this is not it." The placeholder is never written to state and never sent back. A retrieve that returns the real secret is hashed in memory, compared with the digest, and dropped. A mismatch fails the apply. The secret text is not stored and is not sent back.
+
+Salesforce-managed providers (Facebook, Google, Salesforce, and the other managed types) leave `authorizeUrl`, `tokenUrl`, `userInfoUrl`, `defaultScopes`, `consumerKey`, and `consumerSecret` blank. If any one of those is set, both the consumer key and the consumer secret are required. `OpenIdConnect` also requires the three endpoint URLs. `Apple` requires the 10-character `appleTeam` and `ecKey`. `Custom` requires `customMetadataTypeRecord` (15 characters) and an existing Apex `plugin`. `registrationHandler` is an existing Apex class and requires `executionUser` (`User.Username`).
+
+`OptionsIncludeOrgIdInId` (`includeOrgIdInIdentifier`) cannot be turned off after it is enabled. `OptionsIsPkceEnabled` is only valid for Custom, Facebook, Google, Microsoft, OpenIdConnect, and Salesforce. `sendSecretInApis` defaults to true. Turning it off does not make metadata retrieve return the secret. The placeholder is still not the secret.
+
+Read-only kickoff URLs (`linkKickoffUrl`, `oauthKickoffUrl`, `ssoKickoffUrl`) are recorded from the org. They are not configured here. Changing `targetOrg` replaces the row. An existing developer name is adopted and patched. `list` reads the default org and returns digests, never the key or secret. Nuke is skipped.
+
+```ts
+const provider = yield* Salesforce.AuthProvider("GoogleLogin", {
+  targetOrg: org.alias,
+  developerName: "GoogleLogin",
+  friendlyName: "Google",
+  providerType: "OpenIdConnect",
+  consumerKey: Redacted.make(clientId),
+  consumerSecret: Redacted.make(clientSecret),
+  authorizeUrl: "https://accounts.google.com/o/oauth2/v2/auth",
+  tokenUrl: "https://oauth2.googleapis.com/token",
+  userInfoUrl: "https://openidconnect.googleapis.com/v1/userinfo",
+  defaultScopes: "openid email",
+  pkceEnabled: true,
+  sendClientCredentialsInHeader: true,
+});
+```
+
+`provider.consumerKeySha256` is the digest of the key. Compare another key with `sha256(key)` in memory. Do not log `consumerKey` or `consumerSecret`.
 
 ### `ExternalClientApp`
 
@@ -368,6 +406,10 @@ yield* Salesforce.ExternalCredentialPrincipalAccess("PartnerPrincipalAccess", {
 
 ## Secret handling
 
+`AuthProvider` and `ExternalCredentialSecret` accept a string or `Redacted.make(value)`. Those values are held in process memory for the apply. They are **not** resource props.
+
+`AuthProvider` stores three digests: `consumerKeySha256`, `consumerSecretSha256`, and `ecKeySha256`. The consumer key is hashed the same way an External Client App's consumer key is hashed. The consumer secret is create-only. Metadata retrieve exports `Placeholder_Value` when a secret is defined. That placeholder is not hashed, not stored, and not deployed. See [`AuthProvider`](#authprovider).
+
 `ExternalCredentialSecret` accepts a string or `Redacted.make(value)` per credential key. Those values are held in process memory for the apply. They are **not** resource props.
 
 Alchemy persists props. A `Redacted` value can still be written to state under a marker that keeps the plaintext, so secret values are stored in a process-local map instead of on the resource. State stores:
@@ -423,6 +465,7 @@ These showed up against live API 66 and 68 and are enforced in the provider:
 - **Permission set groups** are assigned with the same `PermissionSetAssignment` sObject, using `PermissionSetGroupId` instead of `PermissionSetId`.
 - **Scratch org cleanup.** Deleting the Dev Hub's `ActiveScratchOrg` row deletes the scratch org. Its `ScratchOrg` field is the 15-character org id.
 - **Permission set definitions** are not created here. Tooling `PermissionSet` does not support create. Deploy the definition with `sf project deploy`, and use this provider to assign it.
+- **Auth provider secret.** REST `ConsumerSecret` is create-only. Metadata retrieve returns the placeholder `Placeholder_Value`, not the secret. State stores SHA-256 digests of the consumer key, the consumer secret, and Apple `EcKey`. The placeholder is not written back.
 - **External Client Apps** are Metadata API only. Enable **Allow access to OAuth consumer secrets via Metadata API** or global OAuth settings cannot be read or deployed. `readMetadata` returns the consumer key in plaintext. Do not log that response. State stores the SHA-256 only. `consumerSecret` is never read or sent. Deploys copy `consumerKey`, `oauthLink`, and `orgScopedExternalApp` from the fresh read and force both rotate flags to false.
 
 ## When to use `sf project deploy` instead
@@ -444,6 +487,7 @@ When the alias and the stage name differ, set `SF_TARGET_ORG` and still pass a s
 - Remote-site DELETE is not in the published Tooling API. Destroy may deactivate instead of delete. The mock covers that fallback.
 - Credential values exist only in process memory for the apply. A crash before the write leaves Salesforce unchanged and leaves nothing secret on disk. A crash after the write still has only the digest in state.
 - This package does not deploy Apex, permission set definitions, or legacy named credentials.
+- `ExternalAuthIdentityProvider` is not a resource. It is a Tooling sObject with its own Connect REST credential, separate from `AuthProvider`.
 - `ScratchOrg` needs the `sf` CLI and an authorized Dev Hub, even when other resources use `SF_ORG_CREDENTIALS`. Scratch org limits are the Dev Hub's: a replacement deletes the old org before creating the new one.
 
 ## License

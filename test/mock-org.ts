@@ -1,6 +1,7 @@
 import { Buffer } from "node:buffer";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
+import { CONSUMER_SECRET_PLACEHOLDER } from "../src/salesforce/authProviderSecrets.js";
 import { metadataFieldsEqual, readMetadataZip, type MetadataField, type MetadataFields } from "../src/salesforce/metadata.js";
 import { escapeXml } from "../src/salesforce/xml.js";
 
@@ -71,6 +72,40 @@ interface StoredCorsOrigin {
   UrlPattern: string;
 }
 
+interface StoredApexClass {
+  Id: string;
+  Name: string;
+}
+
+interface StoredAuthProvider {
+  Id: string;
+  DeveloperName: string;
+  FriendlyName: string;
+  ProviderType: string;
+  ConsumerKey: string | null;
+  /** Real secret. Responses never copy this field through unchanged. */
+  secret: string | null;
+  EcKey: string | null;
+  AuthorizeUrl: string | null;
+  TokenUrl: string | null;
+  UserInfoUrl: string | null;
+  DefaultScopes: string | null;
+  ErrorUrl: string | null;
+  IconUrl: string | null;
+  IdTokenIssuer: string | null;
+  LogoutUrl: string | null;
+  AppleTeam: string | null;
+  CustomMetadataTypeRecord: string | null;
+  ExecutionUserId: string | null;
+  RegistrationHandlerId: string | null;
+  PluginId: string | null;
+  OptionsIncludeOrgIdInId: boolean;
+  OptionsIsPkceEnabled: boolean;
+  OptionsSendAccessTokenInHeader: boolean;
+  OptionsSendClientCredentialsInHeader: boolean;
+  OptionsSendSecretInApis: boolean;
+}
+
 export interface MockOrg {
   readonly url: string;
   readonly requests: RecordedRequest[];
@@ -98,6 +133,40 @@ export interface MockOrg {
   ): string;
   seedGroupAssignment(assigneeId: string, permissionSetGroupId: string): string;
   seedCorsOrigin(fields: { readonly DeveloperName: string; readonly UrlPattern?: string }): string;
+  seedApexClass(name: string, id?: string): string;
+  seedAuthProvider(fields: {
+    readonly developerName: string;
+    readonly friendlyName?: string;
+    readonly providerType?: string;
+    readonly consumerKey?: string | null;
+    readonly consumerSecret?: string | null;
+    readonly ecKey?: string | null;
+    readonly authorizeUrl?: string;
+    readonly tokenUrl?: string;
+    readonly userInfoUrl?: string;
+    readonly defaultScopes?: string;
+    readonly includeOrgId?: boolean;
+    readonly pkceEnabled?: boolean;
+    readonly sendClientCredentialsInHeader?: boolean;
+    readonly executionUserId?: string;
+    readonly registrationHandlerId?: string;
+    readonly pluginId?: string;
+  }): string;
+  authProviders(): ReadonlyArray<{
+    readonly id: string;
+    readonly developerName: string;
+    readonly friendlyName: string;
+    readonly providerType: string;
+    readonly consumerKey: string | null;
+    readonly consumerSecret: string | null;
+    readonly ecKey: string | null;
+    readonly includeOrgId: boolean;
+  }>;
+  /** How retrieve presents ConsumerSecret. Default is the metadata placeholder. */
+  setAuthProviderSecretReadback(mode: "placeholder" | "plaintext" | "omit" | "mask"): void;
+  /** POST error includes the submitted consumer secret so redaction can be tested. */
+  setEchoAuthProviderSecret(echo: boolean): void;
+  editAuthProvider(id: string, fields: { readonly friendlyName?: string }): void;
   /** Change a CORS row behind the provider's back, as an admin in Setup would. */
   editCorsOrigin(id: string, fields: Partial<Omit<StoredCorsOrigin, "Id">>): void;
   corsOrigins(): ReadonlyArray<StoredCorsOrigin>;
@@ -340,6 +409,10 @@ export const startMockOrg = async (options: MockOrgOptions = {}): Promise<MockOr
   const assignments = new Map<string, StoredAssignment>();
   const permissionSetGroups = new Map<string, StoredPermissionSetGroup>();
   const corsOrigins = new Map<string, StoredCorsOrigin>();
+  const apexClasses = new Map<string, StoredApexClass>();
+  const authProviders = new Map<string, StoredAuthProvider>();
+  let authProviderSecretReadback: "placeholder" | "plaintext" | "omit" | "mask" = "placeholder";
+  let echoAuthProviderSecret = false;
   const activeScratchOrgs = new Map<string, StoredActiveScratchOrg>();
   const requests: RecordedRequest[] = [];
   const pages = new Map<string, ReadonlyArray<Record<string, unknown>>>();
@@ -358,6 +431,10 @@ export const startMockOrg = async (options: MockOrgOptions = {}): Promise<MockOr
     assignments.clear();
     permissionSetGroups.clear();
     corsOrigins.clear();
+    apexClasses.clear();
+    authProviders.clear();
+    authProviderSecretReadback = "placeholder";
+    echoAuthProviderSecret = false;
     activeScratchOrgs.clear();
     remoteSites.clear();
     externalCredentials.clear();
@@ -423,6 +500,122 @@ export const startMockOrg = async (options: MockOrgOptions = {}): Promise<MockOr
   const matches = (record: Record<string, unknown>, conditions: ReadonlyArray<Condition>): boolean =>
     conditions.every((condition) => fieldOf(record, condition.field) === condition.value);
 
+  const presentedSecret = (row: StoredAuthProvider): string | null => {
+    if (row.secret === null || authProviderSecretReadback === "omit") {
+      return null;
+    }
+    if (authProviderSecretReadback === "plaintext") {
+      return row.secret;
+    }
+    if (authProviderSecretReadback === "mask") {
+      return "********";
+    }
+    return CONSUMER_SECRET_PLACEHOLDER;
+  };
+
+  const authProviderView = (row: StoredAuthProvider): Record<string, unknown> => {
+    const executionUser = row.ExecutionUserId === null ? undefined : users.get(row.ExecutionUserId);
+    const registrationHandler =
+      row.RegistrationHandlerId === null ? undefined : apexClasses.get(row.RegistrationHandlerId);
+    const plugin = row.PluginId === null ? undefined : apexClasses.get(row.PluginId);
+    return {
+      Id: row.Id,
+      DeveloperName: row.DeveloperName,
+      FriendlyName: row.FriendlyName,
+      ProviderType: row.ProviderType,
+      ConsumerKey: row.ConsumerKey,
+      ConsumerSecret: presentedSecret(row),
+      EcKey: row.EcKey,
+      AuthorizeUrl: row.AuthorizeUrl,
+      TokenUrl: row.TokenUrl,
+      UserInfoUrl: row.UserInfoUrl,
+      DefaultScopes: row.DefaultScopes,
+      ErrorUrl: row.ErrorUrl,
+      IconUrl: row.IconUrl,
+      IdTokenIssuer: row.IdTokenIssuer,
+      LogoutUrl: row.LogoutUrl,
+      AppleTeam: row.AppleTeam,
+      CustomMetadataTypeRecord: row.CustomMetadataTypeRecord,
+      ExecutionUserId: row.ExecutionUserId,
+      RegistrationHandlerId: row.RegistrationHandlerId,
+      PluginId: row.PluginId,
+      OptionsIncludeOrgIdInId: row.OptionsIncludeOrgIdInId,
+      OptionsIsPkceEnabled: row.OptionsIsPkceEnabled,
+      OptionsSendAccessTokenInHeader: row.OptionsSendAccessTokenInHeader,
+      OptionsSendClientCredentialsInHeader: row.OptionsSendClientCredentialsInHeader,
+      OptionsSendSecretInApis: row.OptionsSendSecretInApis,
+      LinkKickoffUrl: `https://mock.example/auth/link/${row.DeveloperName}`,
+      OauthKickoffUrl: `https://mock.example/auth/oauth/${row.DeveloperName}`,
+      SsoKickoffUrl: `https://mock.example/auth/sso/${row.DeveloperName}`,
+      ExecutionUser: executionUser === undefined ? null : { Username: executionUser.Username },
+      RegistrationHandler: registrationHandler === undefined ? null : { Name: registrationHandler.Name },
+      Plugin: plugin === undefined ? null : { Name: plugin.Name },
+    };
+  };
+
+  const optionalString = (body: Record<string, unknown>, key: string): string | null => {
+    if (!(key in body)) {
+      return null;
+    }
+    const value = body[key];
+    if (value === null) {
+      return null;
+    }
+    return typeof value === "string" ? value : null;
+  };
+
+  const authProviderFromBody = (
+    id: string,
+    body: Record<string, unknown>,
+    existing?: StoredAuthProvider,
+  ): StoredAuthProvider => ({
+    Id: id,
+    DeveloperName: typeof body.DeveloperName === "string" ? body.DeveloperName : (existing?.DeveloperName ?? ""),
+    FriendlyName: typeof body.FriendlyName === "string" ? body.FriendlyName : (existing?.FriendlyName ?? ""),
+    ProviderType: typeof body.ProviderType === "string" ? body.ProviderType : (existing?.ProviderType ?? ""),
+    ConsumerKey: "ConsumerKey" in body ? optionalString(body, "ConsumerKey") : (existing?.ConsumerKey ?? null),
+    secret: existing?.secret ?? null,
+    EcKey: "EcKey" in body ? optionalString(body, "EcKey") : (existing?.EcKey ?? null),
+    AuthorizeUrl: "AuthorizeUrl" in body ? optionalString(body, "AuthorizeUrl") : (existing?.AuthorizeUrl ?? null),
+    TokenUrl: "TokenUrl" in body ? optionalString(body, "TokenUrl") : (existing?.TokenUrl ?? null),
+    UserInfoUrl: "UserInfoUrl" in body ? optionalString(body, "UserInfoUrl") : (existing?.UserInfoUrl ?? null),
+    DefaultScopes: "DefaultScopes" in body ? optionalString(body, "DefaultScopes") : (existing?.DefaultScopes ?? null),
+    ErrorUrl: "ErrorUrl" in body ? optionalString(body, "ErrorUrl") : (existing?.ErrorUrl ?? null),
+    IconUrl: "IconUrl" in body ? optionalString(body, "IconUrl") : (existing?.IconUrl ?? null),
+    IdTokenIssuer: "IdTokenIssuer" in body ? optionalString(body, "IdTokenIssuer") : (existing?.IdTokenIssuer ?? null),
+    LogoutUrl: "LogoutUrl" in body ? optionalString(body, "LogoutUrl") : (existing?.LogoutUrl ?? null),
+    AppleTeam: "AppleTeam" in body ? optionalString(body, "AppleTeam") : (existing?.AppleTeam ?? null),
+    CustomMetadataTypeRecord:
+      "CustomMetadataTypeRecord" in body
+        ? optionalString(body, "CustomMetadataTypeRecord")
+        : (existing?.CustomMetadataTypeRecord ?? null),
+    ExecutionUserId:
+      "ExecutionUserId" in body ? optionalString(body, "ExecutionUserId") : (existing?.ExecutionUserId ?? null),
+    RegistrationHandlerId:
+      "RegistrationHandlerId" in body
+        ? optionalString(body, "RegistrationHandlerId")
+        : (existing?.RegistrationHandlerId ?? null),
+    PluginId: "PluginId" in body ? optionalString(body, "PluginId") : (existing?.PluginId ?? null),
+    OptionsIncludeOrgIdInId:
+      typeof body.OptionsIncludeOrgIdInId === "boolean"
+        ? body.OptionsIncludeOrgIdInId
+        : (existing?.OptionsIncludeOrgIdInId ?? false),
+    OptionsIsPkceEnabled:
+      typeof body.OptionsIsPkceEnabled === "boolean" ? body.OptionsIsPkceEnabled : (existing?.OptionsIsPkceEnabled ?? false),
+    OptionsSendAccessTokenInHeader:
+      typeof body.OptionsSendAccessTokenInHeader === "boolean"
+        ? body.OptionsSendAccessTokenInHeader
+        : (existing?.OptionsSendAccessTokenInHeader ?? false),
+    OptionsSendClientCredentialsInHeader:
+      typeof body.OptionsSendClientCredentialsInHeader === "boolean"
+        ? body.OptionsSendClientCredentialsInHeader
+        : (existing?.OptionsSendClientCredentialsInHeader ?? false),
+    OptionsSendSecretInApis:
+      typeof body.OptionsSendSecretInApis === "boolean"
+        ? body.OptionsSendSecretInApis
+        : (existing?.OptionsSendSecretInApis ?? true),
+  });
+
   const queryRows = (soql: string): Record<string, unknown>[] => {
     const name = objectName(soql);
     const conditions = parseWhere(soql);
@@ -459,6 +652,14 @@ export const startMockOrg = async (options: MockOrgOptions = {}): Promise<MockOr
     }
     if (name === "Profile") {
       return [...profiles.values()].map((profile) => ({ ...profile })).filter((record) => matches(record, conditions));
+    }
+    if (name === "ApexClass") {
+      return [...apexClasses.values()].map((apexClass) => ({ ...apexClass })).filter((record) => matches(record, conditions));
+    }
+    if (name === "AuthProvider") {
+      return [...authProviders.values()]
+        .map((provider) => authProviderView(provider))
+        .filter((record) => matches(record, conditions));
     }
     if (name === "ExternalClientApplication") {
       return [...clientApps.values()]
@@ -1667,6 +1868,91 @@ export const startMockOrg = async (options: MockOrgOptions = {}): Promise<MockOr
           }
         }
 
+        if (resource === "AuthProvider") {
+          const referencesExist = (candidate: StoredAuthProvider): boolean => {
+            if (candidate.ExecutionUserId !== null && !users.has(candidate.ExecutionUserId)) {
+              return false;
+            }
+            if (candidate.RegistrationHandlerId !== null && !apexClasses.has(candidate.RegistrationHandlerId)) {
+              return false;
+            }
+            if (candidate.PluginId !== null && !apexClasses.has(candidate.PluginId)) {
+              return false;
+            }
+            return true;
+          };
+          if (request.method === "POST") {
+            if (body === undefined) {
+              fail(response, 400, "Required fields missing", "REQUIRED_FIELD_MISSING");
+              return;
+            }
+            if (
+              typeof body.DeveloperName !== "string" ||
+              typeof body.FriendlyName !== "string" ||
+              typeof body.ProviderType !== "string"
+            ) {
+              fail(response, 400, "DeveloperName, FriendlyName, and ProviderType are required", "REQUIRED_FIELD_MISSING");
+              return;
+            }
+            if ([...authProviders.values()].some((provider) => provider.DeveloperName === body.DeveloperName)) {
+              fail(response, 400, "duplicate developer name", "DUPLICATE_DEVELOPER_NAME");
+              return;
+            }
+            if ("ConsumerSecret" in body) {
+              const submitted = body.ConsumerSecret;
+              if (submitted === CONSUMER_SECRET_PLACEHOLDER || (typeof submitted === "string" && /^\*+$/.test(submitted))) {
+                fail(response, 400, "ConsumerSecret placeholder is not a secret", "INVALID_INPUT");
+                return;
+              }
+              if (echoAuthProviderSecret && typeof submitted === "string") {
+                fail(response, 400, `rejected consumer secret ${submitted}`, "FIELD_INTEGRITY_EXCEPTION");
+                return;
+              }
+            }
+            const providerId = nextId("0SO");
+            const created = authProviderFromBody(providerId, body);
+            if (typeof body.ConsumerSecret === "string") {
+              created.secret = body.ConsumerSecret;
+            }
+            if (!referencesExist(created)) {
+              fail(response, 400, "invalid cross reference id", "INVALID_CROSS_REFERENCE_KEY");
+              return;
+            }
+            authProviders.set(providerId, created);
+            send(response, 201, { id: providerId, success: true, errors: [] });
+            return;
+          }
+          const provider = id === undefined ? undefined : authProviders.get(id);
+          if (id === undefined || provider === undefined) {
+            fail(response, 404, "The requested resource does not exist", "NOT_FOUND");
+            return;
+          }
+          if (request.method === "GET") {
+            send(response, 200, authProviderView(provider));
+            return;
+          }
+          if (request.method === "PATCH" && body !== undefined) {
+            if ("ConsumerSecret" in body) {
+              fail(response, 400, "ConsumerSecret is not updateable", "INVALID_FIELD_FOR_INSERT_UPDATE");
+              return;
+            }
+            const next = authProviderFromBody(id, body, provider);
+            if (!referencesExist(next)) {
+              fail(response, 400, "invalid cross reference id", "INVALID_CROSS_REFERENCE_KEY");
+              return;
+            }
+            next.secret = provider.secret;
+            authProviders.set(id, next);
+            send(response, 204);
+            return;
+          }
+          if (request.method === "DELETE") {
+            authProviders.delete(id);
+            send(response, 204);
+            return;
+          }
+        }
+
         fail(response, 405, `Unsupported ${request.method} ${resource}`, "METHOD_NOT_ALLOWED");
       } catch (cause) {
         fail(response, 500, cause instanceof Error ? cause.message : String(cause), "UNKNOWN_EXCEPTION");
@@ -1775,6 +2061,68 @@ export const startMockOrg = async (options: MockOrgOptions = {}): Promise<MockOr
       corsOrigins.set(id, { ...origin, ...fields, Id: id });
     },
     corsOrigins: () => [...corsOrigins.values()],
+    seedApexClass: (name, id) => {
+      const classId = id ?? nextId("01p");
+      apexClasses.set(classId, { Id: classId, Name: name });
+      return classId;
+    },
+    seedAuthProvider: (fields) => {
+      const id = nextId("0SO");
+      authProviders.set(id, {
+        Id: id,
+        DeveloperName: fields.developerName,
+        FriendlyName: fields.friendlyName ?? fields.developerName,
+        ProviderType: fields.providerType ?? "OpenIdConnect",
+        ConsumerKey: fields.consumerKey ?? null,
+        secret: fields.consumerSecret ?? null,
+        EcKey: fields.ecKey ?? null,
+        AuthorizeUrl: fields.authorizeUrl ?? null,
+        TokenUrl: fields.tokenUrl ?? null,
+        UserInfoUrl: fields.userInfoUrl ?? null,
+        DefaultScopes: fields.defaultScopes ?? null,
+        ErrorUrl: null,
+        IconUrl: null,
+        IdTokenIssuer: null,
+        LogoutUrl: null,
+        AppleTeam: null,
+        CustomMetadataTypeRecord: null,
+        ExecutionUserId: fields.executionUserId ?? null,
+        RegistrationHandlerId: fields.registrationHandlerId ?? null,
+        PluginId: fields.pluginId ?? null,
+        OptionsIncludeOrgIdInId: fields.includeOrgId ?? false,
+        OptionsIsPkceEnabled: fields.pkceEnabled ?? false,
+        OptionsSendAccessTokenInHeader: false,
+        OptionsSendClientCredentialsInHeader: fields.sendClientCredentialsInHeader ?? false,
+        OptionsSendSecretInApis: true,
+      });
+      return id;
+    },
+    authProviders: () =>
+      [...authProviders.values()].map((provider) => ({
+        id: provider.Id,
+        developerName: provider.DeveloperName,
+        friendlyName: provider.FriendlyName,
+        providerType: provider.ProviderType,
+        consumerKey: provider.ConsumerKey,
+        consumerSecret: provider.secret,
+        ecKey: provider.EcKey,
+        includeOrgId: provider.OptionsIncludeOrgIdInId,
+      })),
+    setAuthProviderSecretReadback: (mode) => {
+      authProviderSecretReadback = mode;
+    },
+    setEchoAuthProviderSecret: (echo) => {
+      echoAuthProviderSecret = echo;
+    },
+    editAuthProvider: (id, fields) => {
+      const provider = authProviders.get(id);
+      if (provider === undefined) {
+        throw new Error(`No auth provider ${id}`);
+      }
+      if (fields.friendlyName !== undefined) {
+        provider.FriendlyName = fields.friendlyName;
+      }
+    },
     seedActiveScratchOrg: (fields) => {
       const rowId = nextId("2SR");
       activeScratchOrgs.set(rowId, {

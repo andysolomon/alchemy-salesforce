@@ -1,5 +1,6 @@
 import * as Provider from "alchemy/Provider";
 import * as Layer from "effect/Layer";
+import { AuthProviderProvider, AuthProviderResource } from "./AuthProvider.js";
 import { CspTrustedSite, CspTrustedSiteProvider } from "./CspTrustedSite.js";
 import { OrgDirectoryLive } from "./connection.js";
 import { CorsAllowedOrigin, CorsAllowedOriginProvider } from "./CorsAllowedOrigin.js";
@@ -41,6 +42,7 @@ export const providers = () =>
       PermissionSetAssignment,
       PermissionSetGroupAssignment,
       RemoteSiteSetting,
+      AuthProviderResource,
       ExternalClientAppResource,
       ExternalCredential,
       NamedCredential,
@@ -57,6 +59,7 @@ export const providers = () =>
         PermissionSetAssignmentProvider,
         PermissionSetGroupAssignmentProvider,
         RemoteSiteSettingProvider,
+        AuthProviderProvider,
         ExternalClientAppProvider,
         ExternalCredentialProvider,
         NamedCredentialProvider,
