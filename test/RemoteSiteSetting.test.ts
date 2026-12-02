@@ -98,7 +98,13 @@ test.provider("deactivates a remote site when tooling refuses DELETE", (stack) =
         });
       }),
     );
-    org.setRejectRemoteDelete(true);
+    org.failNext({
+      method: "DELETE",
+      sobject: "RemoteProxy",
+      status: 405,
+      errorCode: "METHOD_NOT_ALLOWED",
+      message: "HTTP Method 'DELETE' not allowed",
+    });
     yield* stack.destroy();
     expect(org.remoteSites()).toHaveLength(1);
     expect(org.remoteSites()[0]?.IsActive).toBe(false);
