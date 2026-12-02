@@ -106,6 +106,31 @@ interface StoredAuthProvider {
   OptionsSendSecretInApis: boolean;
 }
 
+interface StoredIframeUrl {
+  Id: string;
+  Url: string;
+  Context: string;
+}
+
+interface StoredRedirectUrl {
+  Id: string;
+  DeveloperName: string;
+  MasterLabel: string;
+  Url: string;
+}
+
+interface StoredPermissionSetLicense {
+  Id: string;
+  DeveloperName: string;
+  Status: string;
+}
+
+interface StoredLicenseAssignment {
+  Id: string;
+  AssigneeId: string;
+  PermissionSetLicenseId: string;
+}
+
 export interface MockOrg {
   readonly url: string;
   readonly requests: RecordedRequest[];
@@ -170,6 +195,23 @@ export interface MockOrg {
   /** Change a CORS row behind the provider's back, as an admin in Setup would. */
   editCorsOrigin(id: string, fields: Partial<Omit<StoredCorsOrigin, "Id">>): void;
   corsOrigins(): ReadonlyArray<StoredCorsOrigin>;
+  seedIframeUrl(fields: { readonly Url: string; readonly Context?: string }): string;
+  editIframeUrl(id: string, fields: Partial<Omit<StoredIframeUrl, "Id">>): void;
+  iframeUrls(): ReadonlyArray<StoredIframeUrl>;
+  seedRedirectUrl(fields: {
+    readonly DeveloperName: string;
+    readonly Url?: string;
+    readonly MasterLabel?: string;
+  }): string;
+  editRedirectUrl(id: string, fields: Partial<Omit<StoredRedirectUrl, "Id">>): void;
+  redirectUrls(): ReadonlyArray<StoredRedirectUrl>;
+  seedPermissionSetLicense(
+    developerName: string,
+    options?: { readonly status?: string; readonly id?: string },
+  ): string;
+  seedLicenseAssignment(assigneeId: string, permissionSetLicenseId: string): string;
+  deleteLicenseAssignment(id: string): void;
+  licenseAssignments(): ReadonlyArray<StoredLicenseAssignment>;
   /** Dev Hub record for a scratch org. `orgId` may be 15 or 18 characters. */
   seedActiveScratchOrg(fields: { readonly orgId: string; readonly username: string; readonly status?: string }): string;
   activeScratchOrgs(): ReadonlyArray<StoredActiveScratchOrg>;
@@ -413,6 +455,10 @@ export const startMockOrg = async (options: MockOrgOptions = {}): Promise<MockOr
   const authProviders = new Map<string, StoredAuthProvider>();
   let authProviderSecretReadback: "placeholder" | "plaintext" | "omit" | "mask" = "placeholder";
   let echoAuthProviderSecret = false;
+  const iframeUrls = new Map<string, StoredIframeUrl>();
+  const redirectUrls = new Map<string, StoredRedirectUrl>();
+  const permissionSetLicenses = new Map<string, StoredPermissionSetLicense>();
+  const licenseAssignments = new Map<string, StoredLicenseAssignment>();
   const activeScratchOrgs = new Map<string, StoredActiveScratchOrg>();
   const requests: RecordedRequest[] = [];
   const pages = new Map<string, ReadonlyArray<Record<string, unknown>>>();
@@ -435,6 +481,10 @@ export const startMockOrg = async (options: MockOrgOptions = {}): Promise<MockOr
     authProviders.clear();
     authProviderSecretReadback = "placeholder";
     echoAuthProviderSecret = false;
+    iframeUrls.clear();
+    redirectUrls.clear();
+    permissionSetLicenses.clear();
+    licenseAssignments.clear();
     activeScratchOrgs.clear();
     remoteSites.clear();
     externalCredentials.clear();
@@ -479,6 +529,18 @@ export const startMockOrg = async (options: MockOrgOptions = {}): Promise<MockOr
               NamespacePrefix: permissionSet.NamespacePrefix,
               IsOwnedByProfile: permissionSet.IsOwnedByProfile,
             },
+    };
+  };
+
+  const licenseAssignmentRecord = (row: StoredLicenseAssignment): Record<string, unknown> => {
+    const user = [...users.values()].find((candidate) => candidate.Id === row.AssigneeId);
+    const license = permissionSetLicenses.get(row.PermissionSetLicenseId);
+    return {
+      Id: row.Id,
+      AssigneeId: row.AssigneeId,
+      PermissionSetLicenseId: row.PermissionSetLicenseId,
+      Assignee: user === undefined ? null : { Username: user.Username },
+      PermissionSetLicense: license === undefined ? null : { DeveloperName: license.DeveloperName },
     };
   };
 
@@ -643,6 +705,22 @@ export const startMockOrg = async (options: MockOrgOptions = {}): Promise<MockOr
     }
     if (name === "CorsWhitelistEntry") {
       return [...corsOrigins.values()].map((origin) => ({ ...origin })).filter((record) => matches(record, conditions));
+    }
+    if (name === "IframeWhiteListUrl") {
+      return [...iframeUrls.values()].map((row) => ({ ...row })).filter((record) => matches(record, conditions));
+    }
+    if (name === "RedirectWhitelistUrl") {
+      return [...redirectUrls.values()].map((row) => ({ ...row })).filter((record) => matches(record, conditions));
+    }
+    if (name === "PermissionSetLicense") {
+      return [...permissionSetLicenses.values()]
+        .map((license) => ({ ...license }))
+        .filter((record) => matches(record, conditions));
+    }
+    if (name === "PermissionSetLicenseAssign") {
+      return [...licenseAssignments.values()]
+        .map(licenseAssignmentRecord)
+        .filter((record) => matches(record, conditions));
     }
     if (name === "RemoteProxy") {
       return [...remoteSites.values()].map((site) => ({ ...site })).filter((record) => matches(record, conditions));
@@ -1748,6 +1826,146 @@ export const startMockOrg = async (options: MockOrgOptions = {}): Promise<MockOr
           }
         }
 
+        if (resource === "IframeWhiteListUrl") {
+          if (request.method === "POST") {
+            const urlValue = typeof body?.Url === "string" ? body.Url : undefined;
+            const context = typeof body?.Context === "string" ? body.Context : undefined;
+            if (urlValue === undefined || context === undefined) {
+              fail(response, 400, "Required fields missing", "REQUIRED_FIELD_MISSING");
+              return;
+            }
+            if ([...iframeUrls.values()].some((row) => row.Url === urlValue)) {
+              fail(response, 400, "duplicate url", "DUPLICATE_VALUE");
+              return;
+            }
+            const iframeId = nextId("6TS");
+            iframeUrls.set(iframeId, { Id: iframeId, Url: urlValue, Context: context });
+            send(response, 201, { id: iframeId, success: true, errors: [] });
+            return;
+          }
+          const iframe = id === undefined ? undefined : iframeUrls.get(id);
+          if (id === undefined || iframe === undefined) {
+            fail(response, 404, "The requested resource does not exist", "NOT_FOUND");
+            return;
+          }
+          if (request.method === "GET") {
+            send(response, 200, { ...iframe });
+            return;
+          }
+          if (request.method === "PATCH" && body !== undefined) {
+            const next = { ...iframe, ...(body as Partial<StoredIframeUrl>), Id: id };
+            if ([...iframeUrls.values()].some((row) => row.Id !== id && row.Url === next.Url)) {
+              fail(response, 400, "duplicate url", "DUPLICATE_VALUE");
+              return;
+            }
+            iframeUrls.set(id, next);
+            send(response, 204);
+            return;
+          }
+          if (request.method === "DELETE") {
+            iframeUrls.delete(id);
+            send(response, 204);
+            return;
+          }
+        }
+
+        if (resource === "RedirectWhitelistUrl") {
+          if (request.method === "POST") {
+            const name = typeof body?.DeveloperName === "string" ? body.DeveloperName : undefined;
+            if (name === undefined || typeof body?.Url !== "string" || typeof body.MasterLabel !== "string") {
+              fail(response, 400, "Required fields missing", "REQUIRED_FIELD_MISSING");
+              return;
+            }
+            if ([...redirectUrls.values()].some((row) => row.DeveloperName === name)) {
+              fail(response, 400, "duplicate developer name", "DUPLICATE_DEVELOPER_NAME");
+              return;
+            }
+            const redirectId = nextId("9V6");
+            redirectUrls.set(redirectId, {
+              Id: redirectId,
+              DeveloperName: name,
+              MasterLabel: body.MasterLabel,
+              Url: body.Url,
+            });
+            send(response, 201, { id: redirectId, success: true, errors: [] });
+            return;
+          }
+          const redirect = id === undefined ? undefined : redirectUrls.get(id);
+          if (id === undefined || redirect === undefined) {
+            fail(response, 404, "The requested resource does not exist", "NOT_FOUND");
+            return;
+          }
+          if (request.method === "GET") {
+            send(response, 200, { ...redirect });
+            return;
+          }
+          if (request.method === "PATCH" && body !== undefined) {
+            const next = { ...redirect, ...(body as Partial<StoredRedirectUrl>), Id: id };
+            if ([...redirectUrls.values()].some((row) => row.Id !== id && row.DeveloperName === next.DeveloperName)) {
+              fail(response, 400, "duplicate developer name", "DUPLICATE_DEVELOPER_NAME");
+              return;
+            }
+            redirectUrls.set(id, next);
+            send(response, 204);
+            return;
+          }
+          if (request.method === "DELETE") {
+            redirectUrls.delete(id);
+            send(response, 204);
+            return;
+          }
+        }
+
+        if (resource === "PermissionSetLicenseAssign") {
+          if (request.method === "POST") {
+            const assigneeId = typeof body?.AssigneeId === "string" ? body.AssigneeId : undefined;
+            const permissionSetLicenseId =
+              typeof body?.PermissionSetLicenseId === "string" ? body.PermissionSetLicenseId : undefined;
+            if (
+              assigneeId === undefined ||
+              permissionSetLicenseId === undefined ||
+              !users.has(assigneeId) ||
+              !permissionSetLicenses.has(permissionSetLicenseId)
+            ) {
+              fail(response, 400, "invalid cross reference id", "INVALID_CROSS_REFERENCE_KEY");
+              return;
+            }
+            const duplicate = [...licenseAssignments.values()].some(
+              (row) => row.AssigneeId === assigneeId && row.PermissionSetLicenseId === permissionSetLicenseId,
+            );
+            if (duplicate) {
+              fail(response, 400, "duplicate assignment", "DUPLICATE_VALUE");
+              return;
+            }
+            const assignmentId = nextId("2LA");
+            licenseAssignments.set(assignmentId, {
+              Id: assignmentId,
+              AssigneeId: assigneeId,
+              PermissionSetLicenseId: permissionSetLicenseId,
+            });
+            send(response, 201, { id: assignmentId, success: true, errors: [] });
+            return;
+          }
+          if (id === undefined) {
+            fail(response, 400, "Id required", "REQUIRED_FIELD_MISSING");
+            return;
+          }
+          const row = licenseAssignments.get(id);
+          if (row === undefined) {
+            fail(response, 404, "The requested resource does not exist", "NOT_FOUND");
+            return;
+          }
+          if (request.method === "GET") {
+            send(response, 200, licenseAssignmentRecord(row));
+            return;
+          }
+          if (request.method === "DELETE") {
+            licenseAssignments.delete(id);
+            send(response, 204);
+            return;
+          }
+        }
+
         if (resource === "PermissionSetAssignment") {
           if (request.method === "POST") {
             const assigneeId = typeof body?.AssigneeId === "string" ? body.AssigneeId : undefined;
@@ -2123,6 +2341,63 @@ export const startMockOrg = async (options: MockOrgOptions = {}): Promise<MockOr
         provider.FriendlyName = fields.friendlyName;
       }
     },
+    seedIframeUrl: (fields) => {
+      const iframeId = nextId("6TS");
+      iframeUrls.set(iframeId, {
+        Id: iframeId,
+        Url: fields.Url,
+        Context: fields.Context ?? "Surveys",
+      });
+      return iframeId;
+    },
+    editIframeUrl: (id, fields) => {
+      const iframe = iframeUrls.get(id);
+      if (iframe === undefined) {
+        throw new Error(`No iframe allowlist row ${id}`);
+      }
+      iframeUrls.set(id, { ...iframe, ...fields, Id: id });
+    },
+    iframeUrls: () => [...iframeUrls.values()],
+    seedRedirectUrl: (fields) => {
+      const redirectId = nextId("9V6");
+      redirectUrls.set(redirectId, {
+        Id: redirectId,
+        DeveloperName: fields.DeveloperName,
+        MasterLabel: fields.MasterLabel ?? fields.DeveloperName,
+        Url: fields.Url ?? "https://seed.example",
+      });
+      return redirectId;
+    },
+    editRedirectUrl: (id, fields) => {
+      const redirect = redirectUrls.get(id);
+      if (redirect === undefined) {
+        throw new Error(`No redirect allowlist row ${id}`);
+      }
+      redirectUrls.set(id, { ...redirect, ...fields, Id: id });
+    },
+    redirectUrls: () => [...redirectUrls.values()],
+    seedPermissionSetLicense: (developerName, options) => {
+      const licenseId = options?.id ?? nextId("0PL");
+      permissionSetLicenses.set(licenseId, {
+        Id: licenseId,
+        DeveloperName: developerName,
+        Status: options?.status ?? "Active",
+      });
+      return licenseId;
+    },
+    seedLicenseAssignment: (assigneeId, permissionSetLicenseId) => {
+      const assignmentId = nextId("2LA");
+      licenseAssignments.set(assignmentId, {
+        Id: assignmentId,
+        AssigneeId: assigneeId,
+        PermissionSetLicenseId: permissionSetLicenseId,
+      });
+      return assignmentId;
+    },
+    deleteLicenseAssignment: (id) => {
+      licenseAssignments.delete(id);
+    },
+    licenseAssignments: () => [...licenseAssignments.values()],
     seedActiveScratchOrg: (fields) => {
       const rowId = nextId("2SR");
       activeScratchOrgs.set(rowId, {

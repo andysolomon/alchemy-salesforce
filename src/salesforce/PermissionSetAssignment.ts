@@ -151,7 +151,11 @@ const attributesFrom = (
 const queryOne = (connection: ResolvedConnection, soql: string) =>
   Effect.map(queryRecords(connection, soql), (records) => records[0]);
 
-export const requireUser = (connection: ResolvedConnection, username: string) =>
+export const requireUser = (
+  connection: ResolvedConnection,
+  username: string,
+  linkMessage = "Permission set assignment only links an existing user.",
+) =>
   Effect.gen(function* () {
     const records = yield* queryRecords(
       connection,
@@ -160,9 +164,7 @@ export const requireUser = (connection: ResolvedConnection, username: string) =>
     if (records.length === 0) {
       return yield* Effect.fail(
         new SalesforceValidationError({
-          message:
-            `No User with Username '${username}' in this org. ` +
-            "Permission set assignment only links an existing user.",
+          message: `No User with Username '${username}' in this org. ${linkMessage}`,
         }),
       );
     }
