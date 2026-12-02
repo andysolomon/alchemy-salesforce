@@ -4,8 +4,9 @@ import * as Provider from "alchemy/Provider";
 import * as Effect from "effect/Effect";
 import { queryRecords, request } from "./api.js";
 import { connectionFor, type ResolvedConnection } from "./connection.js";
-import { SalesforceValidationError } from "./errors.js";
-import { compileRecipe, refKey, type SeedRecipe, type SeedRow } from "./seedRecipe.js";
+import { redactApiError, SalesforceApiError, SalesforceValidationError } from "./errors.js";
+import { sha256Hex } from "./hash.js";
+import { compileRecipe, refKey, SeedRecipeError, type SeedRecipe, type SeedRow } from "./seedRecipe.js";
 
 export interface DataSeedInput {
   readonly targetOrg: Input<string>;
@@ -29,22 +30,29 @@ interface Attributes {
 export type DataSeed = ResourceInstance<"Salesforce.DataSeed", Props, Attributes>;
 export const DataSeedResource = Resource<DataSeed>("Salesforce.DataSeed");
 const recipes = new Map<string, SeedRow[][]>();
+const problems = new Map<string, string>();
 const invalid = (message: string) => new SalesforceValidationError({ message });
 const declare = (id: string, input: DataSeedInput) =>
   Effect.gen(function* () {
     const seed = input.seed ?? 0;
-    const compiled = yield* Effect.try({
-      try: () => compileRecipe(input.recipe, seed),
-      catch: () =>
-        invalid(
-          "Invalid DataSeed recipe. Check field names, counts, generators and references for missing or cyclic dependencies.",
-        ),
-    }).pipe(Effect.orDie);
-    recipes.set(compiled.hash, compiled.levels);
+    // A stack cannot fail with a provider error, so reconcile reports a bad recipe before any request.
+    let recipeHash: string;
+    try {
+      const compiled = compileRecipe(input.recipe, seed);
+      recipes.set(compiled.hash, compiled.levels);
+      recipeHash = compiled.hash;
+    } catch (cause) {
+      const problem =
+        cause instanceof SeedRecipeError
+          ? `Invalid DataSeed recipe. ${cause.message}`
+          : "Invalid DataSeed recipe. It could not be compiled.";
+      recipeHash = sha256Hex(problem);
+      problems.set(recipeHash, problem);
+    }
     return yield* DataSeedResource(id, {
       targetOrg: input.targetOrg,
       orgId: input.orgId,
-      recipeHash: compiled.hash,
+      recipeHash,
       seed,
     });
   });
@@ -111,6 +119,33 @@ const remove = (c: ResolvedConnection, levels: string[][]) =>
     }
   });
 
+/**
+ * Name the error Salesforce gave for the row or graph node it rejected.
+ * Rows that only rolled back with it carry no reason of their own.
+ */
+const rejected = (path: string, entries: unknown) => {
+  const errors = (Array.isArray(entries) ? entries : []).flatMap((entry) => {
+    const list = entry?.errors ?? entry?.body;
+    return Array.isArray(list) ? list : [];
+  });
+  const text = (value: unknown) => (typeof value === "string" && value ? value : undefined);
+  const code = (error: { statusCode?: unknown; errorCode?: unknown }) =>
+    text(error?.statusCode) ?? text(error?.errorCode);
+  const cause =
+    errors.find((e) => !["PROCESSING_HALTED", "ALL_OR_NONE_OPERATION_ROLLED_BACK"].includes(code(e) ?? "")) ??
+    errors[0];
+  const reason = text(cause?.message);
+  return new SalesforceApiError({
+    message: cause
+      ? `Salesforce rejected the seed (${code(cause) ?? "no status code"})${reason ? `: ${reason}` : "."}`
+      : "Salesforce did not confirm the seed and returned no error.",
+    status: 200,
+    errorCode: cause ? code(cause) : undefined,
+    method: "POST",
+    path,
+  });
+};
+
 const resolveFields = (row: SeedRow, references: Map<string, string>) =>
   Object.fromEntries(
     Object.entries(row.fields).map(([name, value]) => [
@@ -146,9 +181,10 @@ const insert = (c: ResolvedConnection, levels: SeedRow[][], ids: string[][]) =>
           body,
         };
       });
+      const path = `/services/data/v${c.apiVersion}/composite/graph`;
       const result = yield* request(c, {
         method: "POST",
-        path: `/services/data/v${c.apiVersion}/composite/graph`,
+        path,
         body: { graphs: [{ graphId: "seed", compositeRequest }] },
       });
       const graph = (
@@ -166,7 +202,7 @@ const insert = (c: ResolvedConnection, levels: SeedRow[][], ids: string[][]) =>
       )?.graphs?.[0];
       const responses = graph?.graphResponse?.compositeResponse;
       if (!graph?.isSuccessful || !Array.isArray(responses))
-        return yield* Effect.fail(invalid("Salesforce seed graph failed."));
+        return yield* Effect.fail(rejected(path, responses));
       const byRef = new Map(responses.map((r) => [r.referenceId, r.body?.id]));
       let index = 0;
       for (const level of levels) {
@@ -205,7 +241,7 @@ const insert = (c: ResolvedConnection, levels: SeedRow[][], ids: string[][]) =>
             body.length !== records.length ||
             !body.every((r) => r?.success === true && salesforceId(r.id))
           ) {
-            return yield* Effect.fail(invalid("Salesforce seed collection failed."));
+            return yield* Effect.fail(rejected(collections(c), body));
           }
           chunk.forEach((row, j) => {
             references.set(row.key, body[j].id);
@@ -251,6 +287,8 @@ export const DataSeedProvider = Provider.succeed(
       }),
     reconcile: ({ news, olds, output }) =>
       Effect.gen(function* () {
+        const problem = problems.get(news.recipeHash);
+        if (problem) return yield* Effect.fail(invalid(problem));
         if (
           output &&
           olds?.targetOrg === news.targetOrg &&
@@ -265,7 +303,14 @@ export const DataSeedProvider = Provider.succeed(
         if (!connection) return yield* Effect.fail(invalid("Missing scratch org."));
         if (output && olds) yield* cleanup(olds, output);
         const ids: string[][] = [];
+        // Salesforce can quote a rejected value. Field values stay out of errors as they stay out of state.
+        const values = levels
+          .flat()
+          .flatMap((row) => Object.values(row.fields).filter((v): v is string => typeof v === "string"));
         yield* insert(connection, levels, ids).pipe(
+          Effect.mapError((error) =>
+            error instanceof SalesforceApiError ? redactApiError(error, values) : error,
+          ),
           Effect.catch((error) => remove(connection, ids).pipe(Effect.andThen(Effect.fail(error)))),
         );
         const counts: Record<string, number> = Object.create(null);

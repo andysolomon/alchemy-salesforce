@@ -1014,6 +1014,14 @@ export const startMockOrg = async (options: MockOrgOptions = {}): Promise<MockOr
           const body = JSON.parse(await readBody(request));
           requests.push({ method: "POST", resource: "graph", body });
           const refs = new Map<string, string>();
+          if (body.graphs[0].compositeRequest.some((row: { body: Record<string, unknown> }) => row.body.Name === "Reject this fixture")) {
+            send(response, 200, { graphs: [{ graphId: "seed", isSuccessful: false, graphResponse: { compositeResponse:
+              body.graphs[0].compositeRequest.map((row: { referenceId: string; body: Record<string, unknown> }) => ({ referenceId: row.referenceId, httpStatusCode: 400, body: [
+                row.body.Name === "Reject this fixture"
+                  ? { errorCode: "FIELD_CUSTOM_VALIDATION_EXCEPTION", message: `Fixture_Name rule refused ${row.body.Name}` }
+                  : { errorCode: "PROCESSING_HALTED", message: "The transaction was rolled back since another operation in the same transaction failed." }] })) } }] });
+            return;
+          }
           const replies = body.graphs[0].compositeRequest.map((row: { referenceId: string; body: Record<string, unknown> }) => {
             const fields = Object.fromEntries(Object.entries(row.body).map(([k, v]) => {
               const ref = typeof v === "string" && /^@\{(r\d+)\.id\}$/.exec(v);
@@ -1037,7 +1045,9 @@ export const startMockOrg = async (options: MockOrgOptions = {}): Promise<MockOr
             const body = JSON.parse(await readBody(request));
             requests.push({ method: "POST", resource: "seed", body });
             if (body.records.some((r: Record<string, unknown>) => r.Name === "Reject this fixture")) {
-              send(response, 200, body.records.map(() => ({ success: false, errors: [{statusCode: "FIELD_CUSTOM_VALIDATION_EXCEPTION"}] })));
+              send(response, 200, body.records.map((r: Record<string, unknown>) => ({ success: false, errors: [r.Name === "Reject this fixture"
+                ? { statusCode: "FIELD_CUSTOM_VALIDATION_EXCEPTION", message: `Fixture_Name rule refused ${r.Name}`, fields: ["Name"] }
+                : { statusCode: "ALL_OR_NONE_OPERATION_ROLLED_BACK", message: "Record rolled back because not all records were valid and the request was using AllOrNone header", fields: [] }] })));
             } else {
               send(response, 200, body.records.map((r: Record<string, unknown>) => ({ id: insertSeed(r), success: true })));
             }

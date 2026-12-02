@@ -44,6 +44,10 @@ const fixture = (name = "Sensitive fixture", count = 2, seed = 42) =>
     },
   });
 
+/** The typed failure's message. A defect would fail the test instead. */
+const reason = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+  Effect.flip(effect).pipe(Effect.map((error) => String((error as { message?: unknown }).message)));
+
 test.provider(
   "creates related records, plans by digest, replaces and deletes tracked children first",
   (stack) =>
@@ -114,7 +118,7 @@ test.provider("skips cleanup when the alias has moved", (stack) =>
 
 test.provider("cleans up completed chunks after a later collection fails", (stack) =>
   Effect.gen(function* () {
-    const result = yield* Effect.exit(
+    const message = yield* reason(
       stack.deploy(
         Salesforce.DataSeed("FailSeed", {
           targetOrg: "preview",
@@ -131,9 +135,72 @@ test.provider("cleans up completed chunks after a later collection fails", (stac
         }),
       ),
     );
-    expect(Exit.isFailure(result)).toBe(true);
+    expect(message).toBe(
+      "Salesforce rejected the seed (FIELD_CUSTOM_VALIDATION_EXCEPTION): Fixture_Name rule refused [redacted]",
+    );
     expect(org.seedRecords.size).toBe(0);
     expect(org.requests.filter((r) => r.method === "DELETE")).toHaveLength(1);
+  }),
+);
+
+test.provider("reports why Salesforce rejected a graph without the field value", (stack) =>
+  Effect.gen(function* () {
+    const message = yield* reason(stack.deploy(fixture("Reject this fixture")));
+    expect(message).toBe(
+      "Salesforce rejected the seed (FIELD_CUSTOM_VALIDATION_EXCEPTION): Fixture_Name rule refused [redacted]",
+    );
+    expect(org.requests.filter((r) => r.resource === "graph")).toHaveLength(1);
+    expect(org.seedRecords.size).toBe(0);
+  }),
+);
+
+test.provider("writes Date values as UTC calendar dates", (stack) =>
+  Effect.gen(function* () {
+    const result = yield* stack.deploy(
+      Salesforce.DataSeed("Dates", {
+        targetOrg: "preview",
+        orgId,
+        recipe: {
+          opportunity: {
+            object: "Opportunity",
+            fields: ({ faker }) => ({
+              Name: "Renewal",
+              StageName: "Prospecting",
+              CloseDate: new Date("2026-03-05T23:30:00.000Z"),
+              Follow_Up__c: faker.date.soon({ days: 30 }),
+            }),
+          },
+        },
+      }),
+    );
+    const stored = org.seedRecords.get(result.ids[0][0]);
+    expect(stored?.CloseDate).toBe("2026-03-05");
+    expect(stored?.Follow_Up__c).toMatch(/^2024-0[12]-\d{2}$/);
+  }),
+);
+
+test.provider("keeps a named reference when the named records are reordered", (stack) =>
+  Effect.gen(function* () {
+    const named = (order: ReadonlyArray<"pilot" | "renewal">) =>
+      Salesforce.DataSeed("Named", {
+        targetOrg: "preview",
+        orgId,
+        recipe: {
+          accounts: {
+            object: "Account",
+            records: order.map((name) => ({ name, fields: { Name: `${name} account` } })),
+          },
+          buyer: {
+            object: "Contact",
+            fields: { LastName: "Buyer", AccountId: Salesforce.seedRef("accounts", "renewal") },
+          },
+        },
+      });
+    for (const order of [["pilot", "renewal"], ["renewal", "pilot"]] as const) {
+      const result = yield* stack.deploy(named(order));
+      const buyer = org.seedRecords.get(result.ids[1][0]);
+      expect(org.seedRecords.get(String(buyer?.AccountId))?.Name).toBe("renewal account");
+    }
   }),
 );
 
@@ -148,22 +215,32 @@ test.provider("checks a changed target before removing existing fixtures", (stac
   }),
 );
 
-test.provider("rejects missing and cyclic references before writes", (stack) =>
+test.provider("names the recipe problem as a failure before any request", (stack) =>
   Effect.gen(function* () {
-    for (const parent of ["missing", "self"]) {
-      const result = yield* Effect.exit(
-        stack.deploy(
-          Salesforce.DataSeed("Bad", {
-            targetOrg: "preview",
-            orgId,
-            recipe: {
-              self: { object: "Account", fields: { ParentId: Salesforce.seedRef(parent) } },
-            },
-          }),
-        ),
-      );
-      expect(Exit.isFailure(result)).toBe(true);
-    }
+    const bad = (recipe: Salesforce.SeedRecipe) =>
+      reason(stack.deploy(Salesforce.DataSeed("Bad", { targetOrg: "preview", orgId, recipe })));
+    expect(yield* bad({ self: { object: "Account", fields: { ParentId: Salesforce.seedRef("self") } } })).toBe(
+      'Invalid DataSeed recipe. The recipe has a reference cycle involving "self".',
+    );
+    expect(
+      yield* bad({ people: { object: "Contact", fields: { AccountId: Salesforce.seedRef("missing") } } }),
+    ).toBe(
+      'Invalid DataSeed recipe. Group "people" record 0 field AccountId references group "missing", which is not in the recipe.',
+    );
+    expect(
+      yield* bad({
+        accounts: { object: "Account", records: [{ name: "pilot", fields: { Name: "Pilot" } }] },
+        people: { object: "Contact", fields: { AccountId: Salesforce.seedRef("accounts", "renewal") } },
+      }),
+    ).toBe(
+      'Invalid DataSeed recipe. Group "people" record 0 field AccountId references "renewal", but group "accounts" has no record named "renewal".',
+    );
+    expect(yield* bad({ people: { object: "Bad Name!", fields: {} } })).toContain("sObject API name");
+    expect(
+      yield* bad({ people: { object: "Contact", count: 2, fields: () => ({ LastName: undefined as never }) } }),
+    ).toBe(
+      'Invalid DataSeed recipe. Group "people" record 0 field LastName is undefined. Use a string, number, boolean, null, Date or seedRef().',
+    );
     expect(org.requests).toEqual([]);
   }),
 );

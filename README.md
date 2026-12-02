@@ -158,12 +158,33 @@ const seed = yield* Salesforce.DataSeed("PreviewData", {
 });
 ```
 
-`seedRef(group, index)` addresses a zero-based record within a group and defaults to index zero. Groups can appear in any order. Missing references and cycles fail before writes. Generators receive the record index and a recipe-local seeded Faker instance with a fixed reference date. Use pure generators to keep plans repeatable. Field names are Salesforce API names and custom fields must already exist. [Complete scratch-org example](examples/scratch-org-seed.ts).
+`seedRef(group, index)` addresses a zero-based record within a group and defaults to index zero. Groups can appear in any order. Generators receive the record index and a recipe-local seeded Faker instance with a fixed reference date. Use pure generators to keep plans repeatable. Field names are Salesforce API names and custom fields must already exist. [Complete scratch-org example](examples/scratch-org-seed.ts).
+
+A group can list its records instead of a count, and a listed record can have a `name`. `seedRef(group, name)` then follows that record when the list is reordered:
+
+```ts
+recipe: {
+  accounts: {
+    object: "Account",
+    records: [
+      { name: "pilot", fields: { Name: "Pilot Co" } },
+      { name: "renewal", fields: { Name: "Renewal Co" } },
+    ],
+  },
+  buyer: {
+    object: "Contact",
+    fields: { LastName: "Buyer", AccountId: Salesforce.seedRef("accounts", "renewal") },
+  },
+}
+```
+
+A field value is a string, number, boolean, `null`, `seedRef()` or a `Date`. A `Date` is written as its UTC calendar date (`YYYY-MM-DD`), which suits Date fields such as `CloseDate`. For a Date/Time field, pass `date.toISOString()`.
 
 - **Apply.** A connected single-root recipe within Salesforce's 500-node, 15-level and 15-object-type limits uses one atomic Composite Graph. Other recipes use all-or-none sObject Collections of up to 200 records per object and dependency level. [Salesforce graph limits](https://developer.salesforce.com/docs/platform/api-rest/guide/resources-composite-graph-limits.html).
 - **State.** Alchemy persists the alias and org ID for safe routing, a digest of the evaluated recipe, numeric seed, counts and every inserted ID grouped by dependency level. Field values and generator functions stay in memory. Tracking every ID lets destroy target the exact fixtures, including when unrelated records have identical field values.
 - **Redeploy.** Identical materialized content and seed produce a no-op. Changing either replaces the fixtures, deleting children before parents. Destroy tolerates missing records, a deleted org reported by Salesforce, or an alias reassigned to another org. An unchanged recipe leaves manual edits alone.
 - **Recovery.** After a reported batch failure the provider attempts to remove earlier successful batches. If Salesforce commits a request but its response or the subsequent Alchemy state write is lost, some IDs can be unknown. Recreate the disposable scratch org before retrying in that case. Keep unrelated records independent of fixtures to avoid Salesforce cascade or restricted-delete behavior.
+- **Errors.** A recipe problem fails the apply before any request and names the group, record and field, for example `Group "people" record 0 field AccountId references group "missing", which is not in the recipe.` When Salesforce rejects a record, the error carries its status code and message, with recipe string values of four or more characters replaced by `[redacted]`.
 
 ### `CspTrustedSite`
 
