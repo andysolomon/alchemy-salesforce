@@ -1,4 +1,14 @@
 export {
+  AUTH_PROVIDER_TYPES,
+  AuthProvider,
+  PKCE_PROVIDER_TYPES,
+  type AuthProviderAttributes,
+  type AuthProviderInput,
+  type AuthProviderProps,
+  type AuthProviderType,
+} from "./AuthProvider.js";
+export { CONSUMER_SECRET_PLACEHOLDER, isConsumerSecretPlaceholder } from "./authProviderSecrets.js";
+export {
   CSP_CONTEXTS,
   CspTrustedSite,
   type CspContext,
