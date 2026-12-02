@@ -12,6 +12,13 @@ export {
   type CorsAllowedOriginProps,
 } from "./CorsAllowedOrigin.js";
 export {
+  IFRAME_CONTEXTS,
+  IframeWhiteListUrl,
+  type IframeContext,
+  type IframeWhiteListUrlAttributes,
+  type IframeWhiteListUrlProps,
+} from "./IframeWhiteListUrl.js";
+export {
   DELETION_POLICIES,
   ExternalClientApp,
   IP_RELAXATIONS,
@@ -65,11 +72,21 @@ export {
   type PermissionSetAssignmentProps,
 } from "./PermissionSetAssignment.js";
 export {
+  PermissionSetLicenseAssign,
+  type PermissionSetLicenseAssignAttributes,
+  type PermissionSetLicenseAssignProps,
+} from "./PermissionSetLicenseAssign.js";
+export {
   PermissionSetGroupAssignment,
   type PermissionSetGroupAssignmentAttributes,
   type PermissionSetGroupAssignmentProps,
 } from "./PermissionSetGroupAssignment.js";
 export { Providers, providers } from "./Providers.js";
+export {
+  RedirectWhitelistUrl,
+  type RedirectWhitelistUrlAttributes,
+  type RedirectWhitelistUrlProps,
+} from "./RedirectWhitelistUrl.js";
 export {
   RemoteSiteSetting,
   type RemoteSiteSettingAttributes,

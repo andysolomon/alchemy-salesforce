@@ -3,6 +3,7 @@ import * as Layer from "effect/Layer";
 import { CspTrustedSite, CspTrustedSiteProvider } from "./CspTrustedSite.js";
 import { OrgDirectoryLive } from "./connection.js";
 import { CorsAllowedOrigin, CorsAllowedOriginProvider } from "./CorsAllowedOrigin.js";
+import { IframeWhiteListUrl, IframeWhiteListUrlProvider } from "./IframeWhiteListUrl.js";
 import { ExternalClientAppProvider, ExternalClientAppResource } from "./ExternalClientApp.js";
 import { ExternalCredential, ExternalCredentialProvider } from "./ExternalCredential.js";
 import {
@@ -16,10 +17,12 @@ import {
 import { NamedCredential, NamedCredentialProvider } from "./NamedCredential.js";
 import { Org, OrgProvider } from "./Org.js";
 import { PermissionSetAssignment, PermissionSetAssignmentProvider } from "./PermissionSetAssignment.js";
+import { PermissionSetLicenseAssign, PermissionSetLicenseAssignProvider } from "./PermissionSetLicenseAssign.js";
 import {
   PermissionSetGroupAssignment,
   PermissionSetGroupAssignmentProvider,
 } from "./PermissionSetGroupAssignment.js";
+import { RedirectWhitelistUrl, RedirectWhitelistUrlProvider } from "./RedirectWhitelistUrl.js";
 import { RemoteSiteSetting, RemoteSiteSettingProvider } from "./RemoteSiteSetting.js";
 import { ScratchOrg, ScratchOrgProvider } from "./ScratchOrg.js";
 
@@ -38,7 +41,10 @@ export const providers = () =>
       ScratchOrg,
       CspTrustedSite,
       CorsAllowedOrigin,
+      IframeWhiteListUrl,
+      RedirectWhitelistUrl,
       PermissionSetAssignment,
+      PermissionSetLicenseAssign,
       PermissionSetGroupAssignment,
       RemoteSiteSetting,
       ExternalClientAppResource,
@@ -54,7 +60,10 @@ export const providers = () =>
         ScratchOrgProvider,
         CspTrustedSiteProvider,
         CorsAllowedOriginProvider,
+        IframeWhiteListUrlProvider,
+        RedirectWhitelistUrlProvider,
         PermissionSetAssignmentProvider,
+        PermissionSetLicenseAssignProvider,
         PermissionSetGroupAssignmentProvider,
         RemoteSiteSettingProvider,
         ExternalClientAppProvider,

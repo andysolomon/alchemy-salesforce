@@ -1,8 +1,8 @@
 # alchemy-salesforce
 
-Alchemy provider for Salesforce org configuration. It manages scratch orgs, CSP trusted sites, CORS allowed origins, remote site settings, permission set and permission set group assignments, external client apps, external credentials, named credentials, credential secrets, and principal access.
+Alchemy provider for Salesforce org configuration. It manages scratch orgs, CSP trusted sites, CORS allowed origins, trusted domains for inline frames, redirect allowlist URLs, remote site settings, permission set, permission set group, and permission set license assignments, external client apps, external credentials, named credentials, credential secrets, and principal access.
 
-Because Alchemy reads the org back, the same stack also gives you `alchemy drift` for Salesforce: a nightly job can report a trusted site, CORS origin, or credential that someone changed by hand in Setup.
+Because Alchemy reads the org back, the same stack also gives you `alchemy drift` for Salesforce: a nightly job can report a trusted site, CORS origin, iframe domain, redirect URL, or credential that someone changed by hand in Setup.
 
 The public surface matches Alchemy's built-in providers: an Effect `Layer` from `providers()`, and resource constructors you `yield*` inside a stack.
 
@@ -89,7 +89,10 @@ See `examples/single-org.ts` and `examples/multi-org.ts`.
 | `ScratchOrg` | `sf org create scratch` from a Dev Hub. Adopts a live scratch org already under the alias | `sf org delete scratch`, or delete the Dev Hub's `ActiveScratchOrg` row when the alias is not authorized here | `sf org display`, then the Dev Hub. `list` is empty |
 | `CspTrustedSite` | REST sObject `CspTrustedSite` | DELETE that row | SOQL / sObject retrieve |
 | `CorsAllowedOrigin` | REST sObject `CorsWhitelistEntry` | DELETE that row | SOQL / sObject retrieve |
+| `IframeWhiteListUrl` | REST sObject `IframeWhiteListUrl` | DELETE that row | SOQL / sObject retrieve. `Url` is the natural key |
+| `RedirectWhitelistUrl` | REST sObject `RedirectWhitelistUrl` | DELETE that row | SOQL / sObject retrieve |
 | `PermissionSetAssignment` | POST an assignment of an existing permission set to an existing user | DELETE that row (unassign) | SOQL. A new user or permission set is a replace |
+| `PermissionSetLicenseAssign` | POST an assignment of an existing permission set license to an existing user | DELETE that row (unassign) | SOQL. A new user or license is a replace |
 | `PermissionSetGroupAssignment` | POST a `PermissionSetAssignment` with `PermissionSetGroupId` | DELETE that row (unassign) | SOQL. A new user or group is a replace. `list` is empty |
 | `RemoteSiteSetting` | Tooling `RemoteProxy` via `FullName` + `Metadata` | DELETE, or deactivate when the API refuses DELETE | Tooling query on `SiteName` |
 | `ExternalClientApp` | Metadata API deploy of the five External Client App parts. Check-only, then the real deploy | `deletionPolicy: "retain"` (default) drops state and leaves the org. `"delete"` deploys `destructiveChanges.xml` | SOQL `ExternalClientApplication` (`0xI`), then SOAP `readMetadata`. `list` is the default org only |
@@ -165,6 +168,36 @@ yield* Salesforce.CorsAllowedOrigin("LocalDev", {
 });
 ```
 
+### `IframeWhiteListUrl`
+
+Setup's trusted domains for inline frames. The REST sObject is `IframeWhiteListUrl` (`Url`, `Context`). Metadata `IframeWhiteListUrlSettings` is an org-wide settings bundle, so this resource follows the same per-row REST shape as CORS and CSP trusted sites. An existing row with the same `Url` is adopted and patched. Changing the URL or the context updates that row in place.
+
+`url` is a domain. Salesforce documents `example.com`, `*example.com`, and `https://example.com`. A `*.example.com` host is accepted too. A trailing slash is removed. A path or an `http://` URL is rejected before a request is sent.
+
+`context` is required. On API 68 the restricted picklist is `DCH_ADDIN_APP`, `LightningOut`, `Surveys`, `UIEmbedding`, and `VisualforcePages`.
+
+```ts
+yield* Salesforce.IframeWhiteListUrl("Surveys", {
+  targetOrg: org.alias,
+  url: "https://surveys.example.com",
+  context: "Surveys",
+});
+```
+
+### `RedirectWhitelistUrl`
+
+One trusted URL for redirects, stored as the `RedirectWhitelistUrl` sObject (`DeveloperName`, `MasterLabel`, `Url`). The Metadata API type has the same name; create, update, and delete go through REST, as they do for CORS. An existing row with the same developer name is adopted and patched.
+
+`name` is the developer name and can be 80 characters. `url` accepts `example.com`, `*.example.com`, and `https://example.com`, including a path. The host may contain a `*` wildcard. `malformed^url.example.com` and `https://{subdomain}.example.com` are rejected before a request is sent.
+
+```ts
+yield* Salesforce.RedirectWhitelistUrl("PartnerSite", {
+  targetOrg: org.alias,
+  name: "Partner_Site",
+  url: "https://partner.example.com",
+});
+```
+
 ### `PermissionSetGroupAssignment`
 
 Assigns an **existing** permission set group to an **existing** user: a `PermissionSetAssignment` row with `PermissionSetGroupId` set. The group is matched on `DeveloperName` plus optional `NamespacePrefix`. A group whose `Status` is `Failed` is reported before any write. Changing the user or group is a replace.
@@ -189,6 +222,20 @@ Changing the username or the permission set is a **replace**: Alchemy deletes th
 const assignment = yield* Salesforce.PermissionSetAssignment("ExampleAccess", {
   targetOrg: org.alias,
   permissionSet: "Example_Access",
+  username, // Config.NonEmptyString("SF_USERNAME")
+});
+```
+
+### `PermissionSetLicenseAssign`
+
+Assigns an **existing** permission set license to an **existing** user. This does not create either record. The user is matched on `User.Username`. The license is matched on `PermissionSetLicense.DeveloperName`. A license whose `Status` is anything other than `Active` is reported before a new row is inserted. An assignment that already exists is adopted.
+
+`PermissionSetLicenseAssign` has no `update()`. Changing the username or the license is a **replace**: Alchemy deletes the old row, then creates the new one.
+
+```ts
+yield* Salesforce.PermissionSetLicenseAssign("SalesUser", {
+  targetOrg: org.alias,
+  permissionSetLicense: "SalesUserPsl",
   username, // Config.NonEmptyString("SF_USERNAME")
 });
 ```
