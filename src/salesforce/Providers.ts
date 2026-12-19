@@ -1,6 +1,7 @@
 import * as Provider from "alchemy/Provider";
 import * as Layer from "effect/Layer";
 import { AuthProviderProvider, AuthProviderResource } from "./AuthProvider.js";
+import { MetadataPackage, MetadataPackageProvider } from "./MetadataPackage.js";
 import { CspTrustedSite, CspTrustedSiteProvider } from "./CspTrustedSite.js";
 import { OrgDirectoryLive } from "./connection.js";
 import { CorsAllowedOrigin, CorsAllowedOriginProvider } from "./CorsAllowedOrigin.js";
@@ -56,6 +57,7 @@ export const providers = () =>
       NamedCredential,
       ExternalCredentialSecretResource,
       ExternalCredentialPrincipalAccess,
+      MetadataPackage,
     ]),
   ).pipe(
     Layer.provideMerge(
@@ -77,6 +79,7 @@ export const providers = () =>
         NamedCredentialProvider,
         ExternalCredentialSecretProvider,
         ExternalCredentialPrincipalAccessProvider,
+        MetadataPackageProvider,
       ),
     ),
     Layer.provideMerge(OrgDirectoryLive),
