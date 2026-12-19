@@ -1,4 +1,11 @@
 export {
+  MetadataPackage,
+  type MetadataPackageAttributes,
+  type MetadataPackageDeletionPolicy,
+  type MetadataPackageProps,
+} from "./MetadataPackage.js";
+export type { DestructiveMember, PackageFileEntry } from "./metadata.js";
+export {
   AUTH_PROVIDER_TYPES,
   AuthProvider,
   PKCE_PROVIDER_TYPES,

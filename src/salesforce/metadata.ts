@@ -359,6 +359,9 @@ export const readMetadataZip = (
   const entries = unzipStore(archive);
   const files: MetadataFile[] = [];
   let destructive: DestructiveMember[] = [];
+  const rawSources = new Map<string, string>();
+  const metaEntries: Array<{ readonly name: string; readonly text: string }> = [];
+
   for (const entry of entries) {
     const text = Buffer.from(entry.data).toString("utf8");
     if (entry.name === "destructiveChanges.xml") {
@@ -368,10 +371,33 @@ export const readMetadataZip = (
     if (entry.name === "package.xml" || entry.name.endsWith("/")) {
       continue;
     }
-    const root = parseXml(text);
+    if (entry.name.endsWith(".xml")) {
+      metaEntries.push({ name: entry.name, text });
+    } else {
+      rawSources.set(entry.name, text);
+    }
+  }
+
+  for (const entry of metaEntries) {
+    const root = parseXml(entry.text);
     const base = entry.name.split("/").pop() ?? entry.name;
     const fullName = base.replace(/\.[A-Za-z0-9]+-meta\.xml$/, "");
-    files.push({ type: root.name, fullName, fields: fieldsFromElement(root) });
+    const fields: Record<string, MetadataField> = { ...fieldsFromElement(root) };
+    // Attach companion source file body (e.g. classes/Foo.cls for classes/Foo.cls-meta.xml)
+    const companionPath = entry.name.replace(/-meta\.xml$/, "");
+    const companionSource = rawSources.get(companionPath);
+    if (companionSource !== undefined) {
+      fields.body = companionSource;
+    }
+    // For LWC bundles (`lwc/<name>/<name>.js-meta.xml`), attach sibling `.html` too if present
+    if (root.name === "LightningComponentBundle") {
+      const htmlPath = companionPath.replace(/\.js$/, ".html");
+      const htmlSource = rawSources.get(htmlPath);
+      if (htmlSource !== undefined) {
+        fields.template = htmlSource;
+      }
+    }
+    files.push({ type: root.name, fullName, fields });
   }
   return { files, destructive };
 };
@@ -697,15 +723,22 @@ const pollDeploy = (
     return yield* Effect.fail(apiError(`Salesforce deploy '${id}' did not finish.`, 0, "GET", path, secrets));
   });
 
+export interface DeployTestOptions {
+  readonly testLevel?: "NoTestRun" | "RunSpecifiedTests" | "RunLocalTests";
+  readonly runTests?: ReadonlyArray<string>;
+}
+
 const postDeploy = (
   connection: ResolvedConnection,
   archive: Uint8Array,
   checkOnly: boolean,
   secrets: ReadonlyArray<string>,
+  testOptions?: DeployTestOptions,
 ) =>
   Effect.gen(function* () {
     const path = metadataPath(connection.apiVersion);
     const url = `${connection.instanceUrl}${path}`;
+    const testLevel = testOptions?.testLevel ?? "NoTestRun";
     const options = {
       deployOptions: {
         allowMissingFiles: false,
@@ -716,7 +749,10 @@ const postDeploy = (
         purgeOnDelete: false,
         rollbackOnError: true,
         singlePackage: true,
-        testLevel: "NoTestRun",
+        testLevel,
+        ...(testLevel === "RunSpecifiedTests" && testOptions?.runTests && testOptions.runTests.length > 0
+          ? { runTests: [...testOptions.runTests] }
+          : {}),
       },
     };
     let boundary = `AlchemyMetadata${randomBytes(16).toString("hex")}`;
@@ -802,6 +838,70 @@ export interface MetadataDeployInput {
   readonly destructive?: ReadonlyArray<DestructiveMember>;
   readonly sensitive?: ReadonlyArray<string>;
 }
+
+export interface PackageFileEntry {
+  readonly path: string;
+  readonly content: string | Uint8Array;
+}
+
+export interface PackageFilesDeployInput {
+  readonly members?: ReadonlyArray<DestructiveMember>;
+  readonly files?: ReadonlyArray<PackageFileEntry>;
+  readonly destructive?: ReadonlyArray<DestructiveMember>;
+  readonly sensitive?: ReadonlyArray<string>;
+  readonly testLevel?: "NoTestRun" | "RunSpecifiedTests" | "RunLocalTests";
+  readonly runTests?: ReadonlyArray<string>;
+}
+
+/**
+ * Deploy raw Metadata API package files (ApexClass, ApexTrigger,
+ * LightningComponentBundle, StaticResource) using check-only then real deploy
+ * under the per-org lock. Zip bytes stay in memory.
+ */
+export const deployPackageFiles = (connection: ResolvedConnection, input: PackageFilesDeployInput) => {
+  const members = input.members ?? [];
+  const files = input.files ?? [];
+  const destructive = input.destructive ?? [];
+  const secrets = [Redacted.value(connection.accessToken), ...(input.sensitive ?? [])];
+  const testOptions: DeployTestOptions = {
+    ...(input.testLevel ? { testLevel: input.testLevel } : {}),
+    ...(input.runTests ? { runTests: input.runTests } : {}),
+  };
+
+  const run = Effect.gen(function* () {
+    if (files.length === 0 && destructive.length === 0) {
+      return yield* Effect.fail(
+        apiError("Metadata deploy has no components.", 0, "POST", metadataPath(connection.apiVersion), secrets),
+      );
+    }
+    const entries: ZipEntry[] = [
+      {
+        name: "package.xml",
+        data: Buffer.from(packageXml(connection.apiVersion, members), "utf8"),
+      },
+    ];
+    if (destructive.length > 0) {
+      entries.push({
+        name: "destructiveChanges.xml",
+        data: Buffer.from(packageXml(connection.apiVersion, destructive), "utf8"),
+      });
+    }
+    for (const file of files) {
+      entries.push({
+        name: file.path,
+        data: typeof file.content === "string" ? Buffer.from(file.content, "utf8") : file.content,
+      });
+    }
+    const archive = zipStore(entries);
+    const path = metadataPath(connection.apiVersion);
+    const check = yield* postDeploy(connection, archive, true, secrets, testOptions);
+    yield* assertDeploySucceeded(check, secrets, path);
+    const deployed = yield* postDeploy(connection, archive, false, secrets, testOptions);
+    yield* assertDeploySucceeded(deployed, secrets, path);
+    return { check, deploy: deployed };
+  });
+  return gateFor(connection.instanceUrl).withPermits(1)(run);
+};
 
 /**
  * Check-only deploy, then the real deploy, under a per-org lock.
